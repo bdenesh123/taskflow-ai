@@ -8,5 +8,6 @@ import { TasksController } from './tasks.controller';
   imports: [DatabaseModule, JwtAuthModule],
   controllers: [TasksController],
   providers: [TasksService],
+  exports: [TasksService],
 })
 export class TasksModule {}

@@ -27,22 +27,24 @@ export class JwtAuthGuard implements CanActivate {
 
     const token = authHeader.substring(7);
 
+    let payload: { sub: string };
+
     try {
-      const payload = await this.jwtService.verifyAsync(token);
-
-      const user = await this.knex('users')
-        .select('id', 'deactivated_at')
-        .where({ id: payload.sub })
-        .first();
-
-      if (!user || user.deactivated_at !== null) {
-        throw new UnauthorizedException('Invalid or inactive account');
-      }
-
-      request.user = payload;
+      payload = await this.jwtService.verifyAsync(token);
     } catch {
       throw new UnauthorizedException('Invalid or expired access token');
     }
+
+    const user = await this.knex('users')
+      .select('id', 'deactivated_at')
+      .where({ id: payload.sub })
+      .first();
+
+    if (!user || user.deactivated_at !== null) {
+      throw new UnauthorizedException('Invalid or inactive account');
+    }
+
+    request.user = payload;
 
     return true;
   }
