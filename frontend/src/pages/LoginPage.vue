@@ -123,7 +123,7 @@ async function handleSubmit() {
         </button>
       </form>
 
-      <p class="mt-8 text-center text-sm text-muted">
+      <p v-if="!errorMessage" class="mt-8 text-center text-sm text-muted">
         Don't have an account?
 
         <RouterLink

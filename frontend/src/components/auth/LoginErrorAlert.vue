@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { AlertCircle } from "lucide-vue-next";
+
 defineProps<{
   message: string;
   showRegistrationGuidance: boolean;
@@ -6,19 +8,25 @@ defineProps<{
 </script>
 
 <template>
-  <div role="alert" class="space-y-2 text-sm text-red-600 dark:text-red-400">
-    <p>{{ message }}</p>
+  <div
+    role="alert"
+    class="flex items-start gap-3 rounded-xl border border-red-500/20 bg-red-500/5 p-3"
+  >
+    <AlertCircle :size="17" class="mt-0.5 shrink-0 text-red-500" />
 
-    <div v-if="showRegistrationGuidance" class="space-y-2">
-      <p class="text-foreground">
-        If you're new to Taskflow AI, create an account to get started.
+    <div class="min-w-0 flex-1 space-y-1">
+      <h2 class="text-sm font-medium text-foreground">Unable to sign in</h2>
+      <p class="text-sm leading-5 text-muted">{{ message }}</p>
+
+      <p v-if="showRegistrationGuidance" class="text-sm leading-5 text-muted">
+        New to TaskFlow?
+        <RouterLink
+          to="/register"
+          class="font-medium text-foreground underline-offset-4 hover:underline"
+        >
+          Create an account </RouterLink
+        >.
       </p>
-      <RouterLink
-        to="/register"
-        class="inline-flex rounded-lg bg-primary px-4 py-2 font-medium text-primary-foreground transition hover:opacity-85"
-      >
-        Create an account
-      </RouterLink>
     </div>
   </div>
 </template>

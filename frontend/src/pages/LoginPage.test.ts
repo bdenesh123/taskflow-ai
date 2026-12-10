@@ -47,11 +47,11 @@ describe("login page", () => {
     );
     expect(loginError.showRegistrationGuidance).toBe(true);
     expect(html).toContain(loginError.message);
-    expect(html).toContain(
-      "If you&#39;re new to Taskflow AI, create an account to get started.",
-    );
+    expect(html).toContain("Unable to sign in");
+    expect(html).toContain("New to TaskFlow?");
     expect(html).toContain('href="/register"');
     expect(html).toContain("Create an account");
+    expect(html).not.toContain("bg-primary");
     expect(router.resolve("/register").name).toBe("register");
   });
 
