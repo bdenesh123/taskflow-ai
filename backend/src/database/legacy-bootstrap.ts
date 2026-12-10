@@ -27,6 +27,11 @@ const checkPublicSchema = `
         ON dependency.refobjid = namespace.oid
       WHERE dependency.refclassid = 'pg_catalog.pg_namespace'::pg_catalog.regclass
         AND namespace.nspname = 'public'
+        AND NOT (
+          dependency.classid =
+            'pg_catalog.pg_default_acl'::pg_catalog.regclass
+          AND dependency.deptype = 'a'
+        )
     ) OR EXISTS (
       SELECT 1
       FROM pg_catalog.pg_extension AS extension

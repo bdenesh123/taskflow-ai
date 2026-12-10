@@ -64,6 +64,22 @@ describe('legacy database bootstrap', () => {
     expect(client.end).toHaveBeenCalledTimes(1);
   });
 
+  it('allows public default-privilege dependencies without treating the schema as occupied', async () => {
+    const client = mockClient();
+    await bootstrapLegacySchema(
+      productionEnvironment,
+      sql,
+      client.createClient,
+    );
+
+    const preflight = client.query.mock.calls[1][0];
+    expect(preflight).toContain(
+      "dependency.classid =\n            'pg_catalog.pg_default_acl'::pg_catalog.regclass\n          AND dependency.deptype = 'a'",
+    );
+    expect(client.query).toHaveBeenNthCalledWith(3, sql);
+    expect(client.query).toHaveBeenNthCalledWith(4, 'COMMIT');
+  });
+
   it.each([
     [
       { NODE_ENV: 'development' },
@@ -105,7 +121,6 @@ describe('legacy database bootstrap', () => {
   );
 
   it.each([
-    [{ database_name: 'taskflow', schema_exists: true, has_objects: true }],
     [{ database_name: 'taskflow', schema_exists: false, has_objects: false }],
     [{ database_name: 'other', schema_exists: true, has_objects: false }],
     [],
@@ -126,6 +141,36 @@ describe('legacy database bootstrap', () => {
       expect(client.end).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('rejects existing schema objects and keeps the extension check', async () => {
+    const client = mockClient();
+    client.query.mockImplementation(async (statement) => ({
+      rows: statement.includes('pg_catalog.current_database()')
+        ? [
+            {
+              database_name: 'taskflow',
+              schema_exists: true,
+              has_objects: true,
+            },
+          ]
+        : [],
+    }));
+
+    await expect(
+      bootstrapLegacySchema(productionEnvironment, sql, client.createClient),
+    ).rejects.toThrow(
+      'Legacy bootstrap requires an existing, empty public schema.',
+    );
+
+    const preflight = client.query.mock.calls[1][0];
+    expect(preflight).toContain(
+      "dependency.classid =\n            'pg_catalog.pg_default_acl'::pg_catalog.regclass\n          AND dependency.deptype = 'a'",
+    );
+    expect(preflight).toContain('FROM pg_catalog.pg_extension AS extension');
+    expect(client.query).toHaveBeenLastCalledWith('ROLLBACK');
+    expect(client.query).not.toHaveBeenCalledWith(sql);
+    expect(client.end).toHaveBeenCalledTimes(1);
+  });
 
   it('rolls back a failed bootstrap and does not expose database errors', async () => {
     const client = mockClient();
