@@ -10,6 +10,8 @@ import TeamMembersPage from "../pages/TeamMembersPage.vue";
 import PersonalTasksPage from "../pages/PersonalTasksPage.vue";
 import RegisterPage from "../pages/RegisterPage.vue";
 import AccountSettingsPage from "../pages/AccountSettingsPage.vue";
+import AiAssistantPage from "../pages/AiAssistantPage.vue";
+import NotFoundPage from "../pages/NotFoundPage.vue";
 
 function isTokenExpired(token: string): boolean {
   try {
@@ -85,6 +87,16 @@ const router = createRouter({
           name: "project-details",
           component: ProjectDetailsPage,
           props: true,
+        },
+        {
+          path: "ai",
+          name: "ai-assistant",
+          component: AiAssistantPage,
+        },
+        {
+          path: ":pathMatch(.*)*",
+          name: "not-found",
+          component: NotFoundPage,
         },
       ],
     },

@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { getTasks, type Task } from "../../api/tasks";
 import { computed, onMounted, ref } from "vue";
 import { FolderKanban } from "lucide-vue-next";
 
-import { getProjects, type Project } from "../../api/projects";
 import type { AuthUser } from "../../api/auth";
+import { useDashboardData } from "../composables/useDashboardData";
 import { formatDate } from "../utils/date";
 
 // Current authenticated user
@@ -12,51 +11,17 @@ const currentUser = ref<AuthUser | null>(
   JSON.parse(sessionStorage.getItem("taskflow_user") || "null"),
 );
 
-// Dashboard data
-const projects = ref<Project[]>([]);
-const tasks = ref<Task[]>([]);
-
-// Loading and error states
-const isLoading = ref(true);
-const projectsError = ref("");
-const tasksError = ref("");
-
-// Fetch projects and their tasks
-async function loadDashboard() {
-  isLoading.value = true;
-  projectsError.value = "";
-  tasksError.value = "";
-  projects.value = [];
-  tasks.value = [];
-
-  try {
-    projects.value = await getProjects();
-
-    const taskResults = await Promise.allSettled(
-      projects.value.map((project) => getTasks(project.id)),
-    );
-
-    tasks.value = taskResults
-      .filter(
-        (result): result is PromiseFulfilledResult<Task[]> =>
-          result.status === "fulfilled",
-      )
-      .flatMap((result) => result.value);
-
-    const hasFailedRequest = taskResults.some(
-      (result) => result.status === "rejected",
-    );
-
-    if (hasFailedRequest) {
-      tasksError.value = "Some project tasks could not be loaded.";
-    }
-  } catch (error) {
-    console.error("Failed to load dashboard:", error);
-    projectsError.value = "Unable to load projects.";
-  } finally {
-    isLoading.value = false;
-  }
-}
+const {
+  projects,
+  tasks,
+  isLoading,
+  projectsError,
+  taskDataAvailability,
+  failedTaskProjects,
+  retryingTaskProjects,
+  loadDashboard,
+  retryFailedTaskProjects,
+} = useDashboardData();
 
 // Dashboard statistics
 const activeProjectsCount = computed(
@@ -120,8 +85,7 @@ onMounted(loadDashboard);
         <p class="mt-2 text-sm text-muted">
           A clear view of your projects and work,
           <span class="font-medium text-foreground">
-            {{ currentUser?.name || "there" }} </span
-          >.
+            {{ currentUser?.name || "there" }} </span>.
         </p>
       </div>
 
@@ -138,25 +102,51 @@ onMounted(loadDashboard);
       <article class="rounded-2xl border border-border bg-surface p-5">
         <p class="text-sm text-muted">Active projects</p>
         <p class="mt-4 text-3xl font-semibold">
-          {{ isLoading ? "—" : activeProjectsCount }}
+          {{ isLoading || projectsError ? "—" : activeProjectsCount }}
         </p>
-        <p class="mt-2 text-xs text-muted">Your ongoing work</p>
+        <p class="mt-2 text-xs text-muted">
+          {{ projectsError ? "Unavailable" : "Your ongoing work" }}
+        </p>
       </article>
 
       <article class="rounded-2xl border border-border bg-surface p-5">
         <p class="text-sm text-muted">Tasks assigned to me</p>
         <p class="mt-4 text-3xl font-semibold">
-          {{ isLoading ? "—" : myTasksCount }}
+          {{
+            isLoading || taskDataAvailability === "unavailable"
+              ? "—"
+              : myTasksCount
+          }}
         </p>
-        <p class="mt-2 text-xs text-muted">Work requiring your attention</p>
+        <p class="mt-2 text-xs text-muted">
+          {{
+            taskDataAvailability === "partial"
+              ? "Partial data"
+              : taskDataAvailability === "unavailable"
+                ? "Unavailable"
+                : "Work requiring your attention"
+          }}
+        </p>
       </article>
 
       <article class="rounded-2xl border border-border bg-surface p-5">
         <p class="text-sm text-muted">Tasks completed</p>
         <p class="mt-4 text-3xl font-semibold">
-          {{ isLoading ? "—" : completedTasksCount }}
+          {{
+            isLoading || taskDataAvailability === "unavailable"
+              ? "—"
+              : completedTasksCount
+          }}
         </p>
-        <p class="mt-2 text-xs text-muted">Your completed work</p>
+        <p class="mt-2 text-xs text-muted">
+          {{
+            taskDataAvailability === "partial"
+              ? "Partial data"
+              : taskDataAvailability === "unavailable"
+                ? "Unavailable"
+                : "Your completed work"
+          }}
+        </p>
       </article>
     </section>
 
@@ -177,9 +167,33 @@ onMounted(loadDashboard);
         </RouterLink>
       </div>
 
+      <div
+        v-if="taskDataAvailability === 'partial'"
+        class="mb-4 rounded-xl border border-border bg-surface p-4 text-sm text-muted"
+      >
+        <p role="status">
+          Some project tasks could not be loaded:
+          {{ failedTaskProjects.map((project) => project.name).join(", ") }}.
+          Showing available tasks only.
+        </p>
+        <button
+          type="button"
+          class="mt-3 rounded-lg border border-border px-3 py-2 text-sm font-medium transition hover:bg-background disabled:cursor-not-allowed disabled:opacity-60"
+          :disabled="retryingTaskProjects"
+          @click="retryFailedTaskProjects"
+        >
+          {{
+            retryingTaskProjects
+              ? "Retrying failed projects..."
+              : "Retry failed projects"
+          }}
+        </button>
+      </div>
+
       <!-- Loading state -->
       <div
         v-if="isLoading"
+        role="status"
         class="rounded-2xl border border-border bg-surface p-8 text-center text-sm text-muted"
       >
         Loading projects...
@@ -188,9 +202,18 @@ onMounted(loadDashboard);
       <!-- Error state -->
       <div
         v-else-if="projectsError"
+        role="alert"
         class="rounded-2xl border border-border bg-surface p-8 text-center text-sm text-red-500"
       >
         {{ projectsError }}
+        <button
+          type="button"
+          class="mt-4 rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition hover:bg-background disabled:cursor-not-allowed disabled:opacity-60"
+          :disabled="isLoading"
+          @click="loadDashboard"
+        >
+          {{ isLoading ? "Loading projects..." : "Retry loading projects" }}
+        </button>
       </div>
 
       <!-- Empty state -->
@@ -270,17 +293,36 @@ onMounted(loadDashboard);
       <!-- Loading state -->
       <div
         v-if="isLoading"
+        role="status"
         class="rounded-2xl border border-border bg-surface p-8 text-center text-sm text-muted"
       >
         Loading tasks...
       </div>
 
-      <!-- Error state -->
+      <!-- Unavailable state -->
       <div
-        v-else-if="tasksError"
+        v-else-if="taskDataAvailability === 'unavailable'"
+        role="alert"
         class="rounded-2xl border border-border bg-surface p-8 text-center text-sm text-red-500"
       >
-        {{ tasksError }}
+        {{
+          projectsError
+            ? "Project and task data are unavailable."
+            : `Tasks could not be loaded for: ${failedTaskProjects.map((project) => project.name).join(", ")}.`
+        }}
+        <button
+          v-if="!projectsError"
+          type="button"
+          class="mt-4 rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition hover:bg-background disabled:cursor-not-allowed disabled:opacity-60"
+          :disabled="retryingTaskProjects"
+          @click="retryFailedTaskProjects"
+        >
+          {{
+            retryingTaskProjects
+              ? "Retrying failed projects..."
+              : "Retry failed projects"
+          }}
+        </button>
       </div>
 
       <!-- Empty state -->
@@ -288,9 +330,19 @@ onMounted(loadDashboard);
         v-else-if="myTasks.length === 0"
         class="rounded-2xl border border-border bg-surface p-8 text-center"
       >
-        <h3 class="font-semibold">No tasks assigned to you</h3>
+        <h3 class="font-semibold">
+          {{
+            taskDataAvailability === "partial"
+              ? "No tasks assigned in the loaded projects"
+              : "No tasks assigned to you"
+          }}
+        </h3>
         <p class="mt-2 text-sm text-muted">
-          Tasks assigned to you will appear here.
+          {{
+            taskDataAvailability === "partial"
+              ? "Other project task data could not be loaded."
+              : "Tasks assigned to you will appear here."
+          }}
         </p>
       </div>
 
@@ -390,56 +442,94 @@ onMounted(loadDashboard);
           Tasks that have passed their due dates and are not yet completed.
         </p>
       </div>
-
       <!-- Empty state -->
       <div
-        v-if="overdueTasks.length === 0"
+        v-if="taskDataAvailability === 'loading'"
+        role="status"
+        class="rounded-2xl border border-border bg-surface p-6 text-center text-sm text-muted"
+      >
+        Loading overdue tasks...
+      </div>
+
+      <div
+        v-else-if="taskDataAvailability === 'unavailable'"
+        role="status"
+        class="rounded-2xl border border-border bg-surface p-6 text-center text-sm text-red-500"
+      >
+        Overdue task data is unavailable.
+      </div>
+
+      <div
+        v-else-if="overdueTasks.length === 0"
         class="rounded-2xl border border-border bg-surface p-6 text-center"
       >
-        <p class="text-sm font-medium">No overdue tasks</p>
+        <p class="text-sm font-medium">
+          {{
+            taskDataAvailability === "partial"
+              ? "No overdue tasks in the loaded projects"
+              : "No overdue tasks"
+          }}
+        </p>
         <p class="mt-1 text-xs text-muted">
-          You're all caught up! There are no overdue tasks assigned to you.
+          {{
+            taskDataAvailability === "partial"
+              ? `Other project task data could not be loaded: ${failedTaskProjects.map((project) => project.name).join(", ")}.`
+              : "You're all caught up! There are no overdue tasks assigned to you."
+          }}
         </p>
       </div>
 
       <!-- Overdue task list -->
-      <div v-else class="space-y-3">
-        <RouterLink
-          v-for="task in overdueTasks"
-          :key="task.id"
-          :to="`/projects/${task.project_id}`"
-          class="block rounded-xl border border-border bg-surface p-5 transition-colors hover:border-muted"
+      <div v-else>
+        <p
+          v-if="taskDataAvailability === 'partial'"
+          role="status"
+          class="mb-3 text-sm text-muted"
         >
-          <div
-            class="flex flex-col justify-between gap-3 sm:flex-row sm:items-center"
+          Showing overdue tasks from loaded projects only. Task data could not
+          be loaded for
+          {{ failedTaskProjects.map((project) => project.name).join(", ") }}.
+        </p>
+        <div class="space-y-3">
+          <RouterLink
+            v-for="task in overdueTasks"
+            :key="task.id"
+            :to="`/projects/${task.project_id}`"
+            class="block rounded-xl border border-border bg-surface p-5 transition-colors hover:border-muted"
           >
-            <div>
-              <p class="text-sm font-medium">{{ task.title }}</p>
+            <div
+              class="flex flex-col justify-between gap-3 sm:flex-row sm:items-center"
+            >
+              <div>
+                <p class="text-sm font-medium">{{ task.title }}</p>
 
-              <p class="mt-1 text-xs text-muted">
-                {{
-                  projects.find((project) => project.id === task.project_id)
-                    ?.name
-                }}
-              </p>
+                <p class="mt-1 text-xs text-muted">
+                  {{
+                    projects.find((project) => project.id === task.project_id)
+                      ?.name
+                  }}
+                </p>
+              </div>
+
+              <div class="flex items-center gap-3">
+                <span
+                  class="rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-medium text-red-500"
+                >
+                  Due
+                  {{
+                    new Date(`${task.due_date}T00:00:00`).toLocaleDateString()
+                  }}
+                </span>
+
+                <span
+                  class="rounded-full bg-surface-secondary px-2.5 py-1 text-xs font-medium capitalize text-muted"
+                >
+                  {{ task.priority }} priority
+                </span>
+              </div>
             </div>
-
-            <div class="flex items-center gap-3">
-              <span
-                class="rounded-full bg-red-500/10 px-2.5 py-1 text-xs font-medium text-red-500"
-              >
-                Due
-                {{ new Date(`${task.due_date}T00:00:00`).toLocaleDateString() }}
-              </span>
-
-              <span
-                class="rounded-full bg-surface-secondary px-2.5 py-1 text-xs font-medium capitalize text-muted"
-              >
-                {{ task.priority }} priority
-              </span>
-            </div>
-          </div>
-        </RouterLink>
+          </RouterLink>
+        </div>
       </div>
     </section>
   </div>

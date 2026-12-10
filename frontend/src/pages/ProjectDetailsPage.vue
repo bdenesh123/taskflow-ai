@@ -1,24 +1,22 @@
 <script setup lang="ts">
-import { onMounted, ref, computed } from "vue";
+import { ref, computed, toRef } from "vue";
+import { useRouter } from "vue-router";
 import ProjectMembers from "../components/projects/ProjectMembers.vue";
 import ProjectHeader from "../components/projects/ProjectHeader.vue";
+import ProjectDeleteConfirmationDialog from "../components/projects/ProjectDeleteConfirmationDialog.vue";
 import ProjectTasks from "../components/projects/ProjectTasks.vue";
 import TaskComments from "../components/projects/TaskComments.vue";
 import type { AuthUser } from "../../api/auth";
 import {
-  getProjectById,
-  getProjectMembers,
   addProjectMember,
-  type Project,
-  type ProjectMember,
+  getEligibleProjectMembers,
   removeProjectMember,
+  transferProjectOwnership,
   updateProject,
+  type EligibleProjectMember,
 } from "../../api/projects";
 
-import { getUsers, type User } from "../../api/users";
-
 import {
-  getTasks,
   createTask,
   updateTask,
   deleteTask,
@@ -28,28 +26,30 @@ import {
 } from "../../api/tasks";
 
 import {
-  getComments,
   updateComment,
   createComment,
   type Comment,
   deleteComment,
 } from "../../api/comments";
+import { useProjectDetailsData } from "../composables/useProjectDetailsData";
+import { usePendingDeletions } from "../composables/usePendingDeletions";
+import { useProjectDeletion } from "../composables/useProjectDeletion";
 
 const props = defineProps<{
   projectId: string;
 }>();
 
+const router = useRouter();
+const projectDeletion = useProjectDeletion(
+  toRef(props, "projectId"),
+  (path) => router.push(path),
+);
+
 const currentUser = ref<AuthUser | null>(
   JSON.parse(sessionStorage.getItem("taskflow_user") || "null"),
 );
 
-const project = ref<Project | null>(null);
-const isLoading = ref(true);
-const errorMessage = ref("");
-const members = ref<ProjectMember[]>([]);
-const isLoadingMembers = ref(true);
-const membersError = ref("");
-const users = ref<User[]>([]);
+const availableUsers = ref<EligibleProjectMember[]>([]);
 const isLoadingUsers = ref(false);
 const usersError = ref("");
 
@@ -61,6 +61,9 @@ const addMemberSuccess = ref("");
 
 const removingUserId = ref("");
 const removeMemberError = ref("");
+const transferringUserId = ref("");
+const transferOwnershipError = ref("");
+const transferOwnershipSuccess = ref("");
 
 const isEditing = ref(false);
 const isSavingProject = ref(false);
@@ -71,10 +74,6 @@ const editName = ref("");
 const editDescription = ref("");
 const editStatus = ref("active");
 const editDueDate = ref("");
-
-const tasks = ref<Task[]>([]);
-const isLoadingTasks = ref(true);
-const tasksError = ref("");
 
 const showCreateTaskForm = ref(false);
 const isCreatingTask = ref(false);
@@ -100,14 +99,10 @@ const editTaskStatus = ref<NonNullable<UpdateTaskData["status"]>>("todo");
 const editTaskPriority = ref<NonNullable<UpdateTaskData["priority"]>>("medium");
 const editTaskDueDate = ref("");
 
-const deletingTaskId = ref<string | null>(null);
+const taskDeletions = usePendingDeletions();
+const deletingTaskIds = taskDeletions.pendingIds;
 const deleteTaskError = ref("");
 const deleteTaskSuccess = ref("");
-
-const selectedTaskId = ref<string | null>(null);
-const comments = ref<Comment[]>([]);
-const isLoadingComments = ref(false);
-const commentsError = ref("");
 
 const newCommentContent = ref("");
 const isCreatingComment = ref(false);
@@ -120,17 +115,112 @@ const isUpdatingComment = ref(false);
 const updateCommentError = ref("");
 const updateCommentSuccess = ref("");
 
-const deletingCommentId = ref<string | null>(null);
+const commentDeletions = usePendingDeletions();
+const deletingCommentIds = commentDeletions.pendingIds;
 const deleteCommentError = ref("");
 const deleteCommentSuccess = ref("");
 
-const availableUsers = computed(() => {
-  const existingMemberIds = new Set(
-    members.value.map((member) => member.user_id),
-  );
+function resetProjectScopedUi() {
+  showAddMember.value = false;
+  selectedUserId.value = "";
+  isAddingMember.value = false;
+  addMemberError.value = "";
+  addMemberSuccess.value = "";
+  availableUsers.value = [];
+  isLoadingUsers.value = false;
+  usersError.value = "";
+  removingUserId.value = "";
+  removeMemberError.value = "";
+  transferringUserId.value = "";
+  transferOwnershipError.value = "";
+  transferOwnershipSuccess.value = "";
 
-  return users.value.filter((user) => !existingMemberIds.has(user.id));
-});
+  isEditing.value = false;
+  isSavingProject.value = false;
+  editProjectError.value = "";
+  editProjectSuccess.value = "";
+  editName.value = "";
+  editDescription.value = "";
+  editStatus.value = "active";
+  editDueDate.value = "";
+
+  showCreateTaskForm.value = false;
+  isCreatingTask.value = false;
+  createTaskError.value = "";
+  createTaskSuccess.value = "";
+  newTaskTitle.value = "";
+  newTaskDescription.value = "";
+  newTaskAssigneeId.value = "";
+  newTaskStatus.value = "todo";
+  newTaskPriority.value = "medium";
+  newTaskDueDate.value = "";
+
+  editingTaskId.value = null;
+  isUpdatingTask.value = false;
+  updateTaskError.value = "";
+  updateTaskSuccess.value = "";
+  editTaskTitle.value = "";
+  editTaskDescription.value = "";
+  editTaskAssigneeId.value = "";
+  editTaskStatus.value = "todo";
+  editTaskPriority.value = "medium";
+  editTaskDueDate.value = "";
+  taskDeletions.clear();
+  deleteTaskError.value = "";
+  deleteTaskSuccess.value = "";
+
+  newCommentContent.value = "";
+  isCreatingComment.value = false;
+  createCommentError.value = "";
+  createCommentSuccess.value = "";
+  editingCommentId.value = null;
+  editCommentContent.value = "";
+  isUpdatingComment.value = false;
+  updateCommentError.value = "";
+  updateCommentSuccess.value = "";
+  commentDeletions.clear();
+  deleteCommentError.value = "";
+  deleteCommentSuccess.value = "";
+}
+
+const {
+  project,
+  isLoading,
+  errorMessage,
+  members,
+  isLoadingMembers,
+  membersError,
+  tasks,
+  isLoadingTasks,
+  tasksError,
+  selectedTaskId,
+  comments,
+  isLoadingComments,
+  commentsError,
+  loadProject,
+  loadMembers,
+  loadTasks,
+  loadComments,
+  retrySelectedTaskComments,
+  captureProjectContext,
+  isCurrentProjectContext,
+} = useProjectDetailsData(toRef(props, "projectId"), resetProjectScopedUi);
+
+const isProjectOwner = computed(
+  () => project.value?.owner_id === currentUser.value?.id,
+);
+
+function openProjectDeletionDialog() {
+  if (!isProjectOwner.value || !project.value) return;
+
+  projectDeletion.openDialog();
+}
+
+function confirmProjectDeletion() {
+  if (!isProjectOwner.value) return;
+
+  return projectDeletion.confirmDeletion();
+}
 
 function openEditForm() {
   if (!project.value) return;
@@ -180,60 +270,24 @@ function openEditCommentForm(comment: Comment) {
   updateCommentSuccess.value = "";
 }
 
-async function loadProject() {
-  isLoading.value = true;
-  errorMessage.value = "";
-
-  try {
-    project.value = await getProjectById(props.projectId);
-  } catch (error) {
-    console.error("Failed to load project:", error);
-    errorMessage.value =
-      "Unable to load this project. It may not exist or you may not have access.";
-  } finally {
-    isLoading.value = false;
-  }
-}
-
-async function loadMembers() {
-  isLoadingMembers.value = true;
-  membersError.value = "";
-
-  try {
-    members.value = await getProjectMembers(props.projectId);
-  } catch (error) {
-    console.error("Failed to load project members:", error);
-    membersError.value = "Unable to load project members.";
-  } finally {
-    isLoadingMembers.value = false;
-  }
-}
-
-async function loadTasks() {
-  isLoadingTasks.value = true;
-  tasksError.value = "";
-
-  try {
-    tasks.value = await getTasks(props.projectId);
-  } catch (error) {
-    console.error("Failed to load project tasks:", error);
-    tasksError.value = "Unable to load project tasks.";
-  } finally {
-    isLoadingTasks.value = false;
-  }
-}
-
 async function loadUsers() {
+  const context = captureProjectContext();
   isLoadingUsers.value = true;
   usersError.value = "";
 
   try {
-    users.value = await getUsers();
+    const candidates = await getEligibleProjectMembers(context.projectId);
+    if (!isCurrentProjectContext(context)) return;
+    availableUsers.value = candidates;
   } catch (error) {
     console.error("Failed to load users:", error);
-    usersError.value = "Unable to load users.";
+    if (isCurrentProjectContext(context)) {
+      usersError.value = "Unable to load eligible project members.";
+    }
   } finally {
-    isLoadingUsers.value = false;
+    if (isCurrentProjectContext(context)) {
+      isLoadingUsers.value = false;
+    }
   }
 }
 
@@ -252,22 +306,32 @@ async function handleAddMember() {
     return;
   }
 
+  const context = captureProjectContext();
+  const userId = selectedUserId.value;
   isAddingMember.value = true;
   addMemberError.value = "";
   addMemberSuccess.value = "";
 
   try {
-    await addProjectMember(props.projectId, selectedUserId.value);
+    await addProjectMember(context.projectId, userId);
+    if (!isCurrentProjectContext(context)) return;
+
     await loadMembers();
+    if (!isCurrentProjectContext(context)) return;
+
     showAddMember.value = false;
     selectedUserId.value = "";
     addMemberSuccess.value = "Member added successfully.";
   } catch (error) {
     console.error("Failed to add project member:", error);
-    addMemberError.value =
-      "Unable to add member. They may already belong to this project, or you may not have permission.";
+    if (isCurrentProjectContext(context)) {
+      addMemberError.value =
+        "Unable to add member. They may already belong to this project, or you may not have permission.";
+    }
   } finally {
-    isAddingMember.value = false;
+    if (isCurrentProjectContext(context)) {
+      isAddingMember.value = false;
+    }
   }
 }
 
@@ -282,17 +346,73 @@ async function handleRemoveMember(userId: string) {
 
   if (!confirmed) return;
 
+  const context = captureProjectContext();
   removingUserId.value = userId;
   removeMemberError.value = "";
 
   try {
-    await removeProjectMember(props.projectId, userId);
+    await removeProjectMember(context.projectId, userId);
+    if (!isCurrentProjectContext(context)) return;
+
     await loadMembers();
   } catch (error) {
     console.error("Failed to remove project member:", error);
-    removeMemberError.value = "Unable to remove this member. Please try again.";
+    if (isCurrentProjectContext(context)) {
+      removeMemberError.value =
+        "Unable to remove this member. Please try again.";
+    }
   } finally {
-    removingUserId.value = "";
+    if (isCurrentProjectContext(context)) {
+      removingUserId.value = "";
+    }
+  }
+}
+
+async function handleTransferOwnership(userId: string) {
+  if (transferringUserId.value) return;
+
+  const member = members.value.find((item) => item.user_id === userId);
+
+  if (
+    !project.value ||
+    !isProjectOwner.value ||
+    !member ||
+    member.role === "owner"
+  ) {
+    return;
+  }
+
+  const confirmed = window.confirm(
+    `Transfer project ownership to ${member.name}? You will remain a project member.`,
+  );
+
+  if (!confirmed) return;
+
+  const context = captureProjectContext();
+  transferringUserId.value = userId;
+  transferOwnershipError.value = "";
+  transferOwnershipSuccess.value = "";
+
+  try {
+    await transferProjectOwnership(context.projectId, userId);
+    if (!isCurrentProjectContext(context)) return;
+
+    showAddMember.value = false;
+    isEditing.value = false;
+    await Promise.all([loadProject(), loadMembers()]);
+    if (!isCurrentProjectContext(context)) return;
+
+    transferOwnershipSuccess.value = `Ownership transferred to ${member.name}.`;
+  } catch (error) {
+    console.error("Failed to transfer project ownership:", error);
+    if (isCurrentProjectContext(context)) {
+      transferOwnershipError.value =
+        "Unable to transfer ownership. Please refresh the project and try again.";
+    }
+  } finally {
+    if (isCurrentProjectContext(context)) {
+      transferringUserId.value = "";
+    }
   }
 }
 
@@ -302,27 +422,34 @@ async function handleUpdateProject() {
     return;
   }
 
+  const context = captureProjectContext();
   isSavingProject.value = true;
   editProjectError.value = "";
   editProjectSuccess.value = "";
 
   try {
-    const updatedProject = await updateProject(props.projectId, {
+    const updatedProject = await updateProject(context.projectId, {
       name: editName.value.trim(),
       description: editDescription.value.trim() || null,
       status: editStatus.value,
       due_date: editDueDate.value || null,
     });
 
+    if (!isCurrentProjectContext(context)) return;
+
     project.value = updatedProject;
     editProjectSuccess.value = "Project updated successfully.";
     isEditing.value = false;
   } catch (error) {
     console.error("Failed to update project:", error);
-    editProjectError.value =
-      "Unable to update this project. Please check your changes and try again.";
+    if (isCurrentProjectContext(context)) {
+      editProjectError.value =
+        "Unable to update this project. Please check your changes and try again.";
+    }
   } finally {
-    isSavingProject.value = false;
+    if (isCurrentProjectContext(context)) {
+      isSavingProject.value = false;
+    }
   }
 }
 
@@ -332,6 +459,7 @@ async function handleCreateTask() {
     return;
   }
 
+  const context = captureProjectContext();
   isCreatingTask.value = true;
   createTaskError.value = "";
   createTaskSuccess.value = "";
@@ -346,19 +474,25 @@ async function handleCreateTask() {
   };
 
   try {
-    await createTask(props.projectId, taskData);
+    await createTask(context.projectId, taskData);
+    if (!isCurrentProjectContext(context)) return;
 
     await loadTasks();
+    if (!isCurrentProjectContext(context)) return;
 
     showCreateTaskForm.value = false;
 
     createTaskSuccess.value = "Task created successfully.";
   } catch (error) {
     console.error("Failed to create task:", error);
-    createTaskError.value =
-      "Unable to create this task. Please check your information and try again.";
+    if (isCurrentProjectContext(context)) {
+      createTaskError.value =
+        "Unable to create this task. Please check your information and try again.";
+    }
   } finally {
-    isCreatingTask.value = false;
+    if (isCurrentProjectContext(context)) {
+      isCreatingTask.value = false;
+    }
   }
 }
 
@@ -370,6 +504,8 @@ async function handleUpdateTask() {
     return;
   }
 
+  const context = captureProjectContext();
+  const taskId = editingTaskId.value;
   isUpdatingTask.value = true;
   updateTaskError.value = "";
 
@@ -383,34 +519,24 @@ async function handleUpdateTask() {
   };
 
   try {
-    await updateTask(props.projectId, editingTaskId.value, taskData);
+    await updateTask(context.projectId, taskId, taskData);
+    if (!isCurrentProjectContext(context)) return;
 
     await loadTasks();
+    if (!isCurrentProjectContext(context)) return;
 
     editingTaskId.value = null;
     updateTaskSuccess.value = "Task updated successfully.";
   } catch (error) {
     console.error("Failed to update task:", error);
-    updateTaskError.value =
-      "Unable to update this task. Please check your changes and try again.";
+    if (isCurrentProjectContext(context)) {
+      updateTaskError.value =
+        "Unable to update this task. Please check your changes and try again.";
+    }
   } finally {
-    isUpdatingTask.value = false;
-  }
-}
-
-async function loadComments(taskId: string) {
-  selectedTaskId.value = taskId;
-  isLoadingComments.value = true;
-  commentsError.value = "";
-  comments.value = [];
-
-  try {
-    comments.value = await getComments(props.projectId, taskId);
-  } catch (error) {
-    console.error("Failed to load task comments:", error);
-    commentsError.value = "Unable to load comments.";
-  } finally {
-    isLoadingComments.value = false;
+    if (isCurrentProjectContext(context)) {
+      isUpdatingTask.value = false;
+    }
   }
 }
 
@@ -421,21 +547,29 @@ async function handleDeleteTask(taskId: string) {
 
   if (!confirmed) return;
 
-  deletingTaskId.value = taskId;
+  const context = captureProjectContext();
   deleteTaskError.value = "";
   deleteTaskSuccess.value = "";
 
   try {
-    await deleteTask(props.projectId, taskId);
+    await taskDeletions.run(
+      taskId,
+      async () => {
+        await deleteTask(context.projectId, taskId);
+        if (!isCurrentProjectContext(context)) return;
 
-    await loadTasks();
+        await loadTasks();
+        if (!isCurrentProjectContext(context)) return;
 
-    deleteTaskSuccess.value = "Task deleted successfully.";
+        deleteTaskSuccess.value = "Task deleted successfully.";
+      },
+      () => isCurrentProjectContext(context),
+    );
   } catch (error) {
     console.error("Failed to delete task:", error);
-    deleteTaskError.value = "Unable to delete this task. Please try again.";
-  } finally {
-    deletingTaskId.value = null;
+    if (isCurrentProjectContext(context)) {
+      deleteTaskError.value = "Unable to delete this task. Please try again.";
+    }
   }
 }
 
@@ -454,22 +588,34 @@ async function handleCreateComment() {
     return;
   }
 
+  const context = captureProjectContext();
+  const taskId = selectedTaskId.value;
   isCreatingComment.value = true;
   createCommentError.value = "";
   createCommentSuccess.value = "";
 
   try {
-    await createComment(props.projectId, selectedTaskId.value, content);
+    await createComment(context.projectId, taskId, content);
+    if (!isCurrentProjectContext(context) || selectedTaskId.value !== taskId) {
+      return;
+    }
 
-    await loadComments(selectedTaskId.value);
+    await loadComments(taskId);
+    if (!isCurrentProjectContext(context) || selectedTaskId.value !== taskId) {
+      return;
+    }
 
     newCommentContent.value = "";
     createCommentSuccess.value = "Comment added successfully.";
   } catch (error) {
     console.error("Failed to create comment:", error);
-    createCommentError.value = "Unable to add comment. Please try again.";
+    if (isCurrentProjectContext(context) && selectedTaskId.value === taskId) {
+      createCommentError.value = "Unable to add comment. Please try again.";
+    }
   } finally {
-    isCreatingComment.value = false;
+    if (isCurrentProjectContext(context)) {
+      isCreatingComment.value = false;
+    }
   }
 }
 
@@ -488,28 +634,36 @@ async function handleUpdateComment() {
     return;
   }
 
+  const context = captureProjectContext();
+  const taskId = selectedTaskId.value;
+  const commentId = editingCommentId.value;
   isUpdatingComment.value = true;
   updateCommentError.value = "";
   updateCommentSuccess.value = "";
 
   try {
-    await updateComment(
-      props.projectId,
-      selectedTaskId.value,
-      editingCommentId.value,
-      content,
-    );
+    await updateComment(context.projectId, taskId, commentId, content);
+    if (!isCurrentProjectContext(context) || selectedTaskId.value !== taskId) {
+      return;
+    }
 
-    await loadComments(selectedTaskId.value);
+    await loadComments(taskId);
+    if (!isCurrentProjectContext(context) || selectedTaskId.value !== taskId) {
+      return;
+    }
 
     editingCommentId.value = null;
     editCommentContent.value = "";
     updateCommentSuccess.value = "Comment updated successfully.";
   } catch (error) {
     console.error("Failed to update comment:", error);
-    updateCommentError.value = "Unable to update comment. Please try again.";
+    if (isCurrentProjectContext(context) && selectedTaskId.value === taskId) {
+      updateCommentError.value = "Unable to update comment. Please try again.";
+    }
   } finally {
-    isUpdatingComment.value = false;
+    if (isCurrentProjectContext(context)) {
+      isUpdatingComment.value = false;
+    }
   }
 }
 
@@ -522,29 +676,42 @@ async function handleDeleteComment(commentId: string) {
 
   if (!confirmed) return;
 
-  deletingCommentId.value = commentId;
+  const context = captureProjectContext();
+  const taskId = selectedTaskId.value;
   deleteCommentError.value = "";
   deleteCommentSuccess.value = "";
 
   try {
-    await deleteComment(props.projectId, selectedTaskId.value, commentId);
+    await commentDeletions.run(
+      commentId,
+      async () => {
+        await deleteComment(context.projectId, taskId, commentId);
+        if (
+          !isCurrentProjectContext(context) ||
+          selectedTaskId.value !== taskId
+        ) {
+          return;
+        }
 
-    await loadComments(selectedTaskId.value);
+        await loadComments(taskId);
+        if (
+          !isCurrentProjectContext(context) ||
+          selectedTaskId.value !== taskId
+        ) {
+          return;
+        }
 
-    deleteCommentSuccess.value = "Comment deleted successfully.";
+        deleteCommentSuccess.value = "Comment deleted successfully.";
+      },
+      () => isCurrentProjectContext(context),
+    );
   } catch (error) {
     console.error("Failed to delete comment:", error);
-    deleteCommentError.value = "Unable to delete comment. Please try again.";
-  } finally {
-    deletingCommentId.value = null;
+    if (isCurrentProjectContext(context) && selectedTaskId.value === taskId) {
+      deleteCommentError.value = "Unable to delete comment. Please try again.";
+    }
   }
 }
-
-onMounted(() => {
-  loadProject();
-  loadMembers();
-  loadTasks();
-});
 </script>
 
 <template>
@@ -559,8 +726,15 @@ onMounted(() => {
     >
       <p class="text-sm text-muted">{{ errorMessage }}</p>
 
+      <RouterLink
+        to="/projects"
+        class="mt-4 inline-flex rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-background"
+      >
+        Back to Projects
+      </RouterLink>
+
       <button
-        class="mt-4 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground"
+        class="ml-3 mt-4 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground"
         @click="loadProject"
       >
         Try again
@@ -577,6 +751,7 @@ onMounted(() => {
 
       <ProjectHeader
         :project="project"
+        :is-project-owner="isProjectOwner"
         :is-editing="isEditing"
         :is-saving-project="isSavingProject"
         :edit-project-error="editProjectError"
@@ -586,16 +761,27 @@ onMounted(() => {
         v-model:edit-status="editStatus"
         v-model:edit-due-date="editDueDate"
         @open-edit-form="openEditForm"
+        @delete-project="openProjectDeletionDialog"
         @submit-update="handleUpdateProject"
         @cancel-edit="isEditing = false"
+      />
+
+      <ProjectDeleteConfirmationDialog
+        v-if="isProjectOwner"
+        :open="projectDeletion.isDialogOpen.value"
+        :project-name="project.name"
+        :is-deleting="projectDeletion.isDeleting.value"
+        :error="projectDeletion.error.value || null"
+        @cancel="projectDeletion.closeDialog"
+        @confirm="confirmProjectDeletion"
       />
 
       <ProjectMembers
         :members="members"
         :is-loading-members="isLoadingMembers"
         :members-error="membersError"
+        :is-project-owner="isProjectOwner"
         :show-add-member="showAddMember"
-        :users="users"
         :is-loading-users="isLoadingUsers"
         :users-error="usersError"
         :available-users="availableUsers"
@@ -605,8 +791,12 @@ onMounted(() => {
         :add-member-success="addMemberSuccess"
         :removing-user-id="removingUserId"
         :remove-member-error="removeMemberError"
+        :transferring-user-id="transferringUserId"
+        :transfer-ownership-error="transferOwnershipError"
+        :transfer-ownership-success="transferOwnershipSuccess"
         @add-member="openAddMemberForm"
         @remove-member="handleRemoveMember"
+        @transfer-ownership="handleTransferOwnership"
         @load-members="loadMembers"
         @load-users="loadUsers"
         @submit-add-member="handleAddMember"
@@ -633,7 +823,7 @@ onMounted(() => {
         :is-updating-task="isUpdatingTask"
         :update-task-error="updateTaskError"
         :update-task-success="updateTaskSuccess"
-        :deleting-task-id="deletingTaskId"
+        :deleting-task-ids="deletingTaskIds"
         :delete-task-error="deleteTaskError"
         :delete-task-success="deleteTaskSuccess"
         v-model:edit-task-title="editTaskTitle"
@@ -659,6 +849,7 @@ onMounted(() => {
         :members="members"
         :is-loading-comments="isLoadingComments"
         :comments-error="commentsError"
+        @retry-load-comments="retrySelectedTaskComments"
         :new-comment-content="newCommentContent"
         :is-creating-comment="isCreatingComment"
         :create-comment-error="createCommentError"
@@ -675,7 +866,7 @@ onMounted(() => {
         @submit-update-comment="handleUpdateComment"
         @cancel-edit-comment="editingCommentId = null"
         @update:edit-comment-content="editCommentContent = $event"
-        :deleting-comment-id="deletingCommentId"
+        :deleting-comment-ids="deletingCommentIds"
         :delete-comment-error="deleteCommentError"
         :delete-comment-success="deleteCommentSuccess"
         @delete-comment="handleDeleteComment"

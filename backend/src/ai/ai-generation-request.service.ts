@@ -15,15 +15,19 @@ export type ExistingRequestResult =
   | { status: 'failed'; error_code: AiGenerationErrorCode | null };
 
 export type AiGenerationErrorCode =
+  | 'provider_unavailable'
   | 'gemini_unavailable'
   | 'rate_limited'
+  | 'quota_exhausted'
   | 'provider_error'
   | 'unexpected_error'
   | 'empty_response';
 
 const SAFE_ERROR_CODES = new Set<string>([
+  'provider_unavailable',
   'gemini_unavailable',
   'rate_limited',
+  'quota_exhausted',
   'provider_error',
   'unexpected_error',
   'empty_response',
@@ -125,6 +129,37 @@ export class AiGenerationRequestService {
         status: 'failed',
         processing_stage: null,
         error_code: errorCode,
+        updated_at: new Date(),
+      });
+  }
+
+  async claimTransientRetry(
+    trx: Knex.Transaction,
+    requestId: string,
+  ): Promise<number> {
+    return AiGenerationRequest.query(trx)
+      .where('id', requestId)
+      .where('status', 'failed')
+      .where('tool_operations_started', false)
+      .whereIn('error_code', ['provider_unavailable', 'rate_limited'])
+      .patch({
+        status: 'pending',
+        processing_stage: 'claimed',
+        error_code: null,
+        updated_at: new Date(),
+      });
+  }
+
+  async markToolOperationsStarted(
+    trx: Knex.Transaction,
+    requestId: string,
+  ): Promise<number> {
+    return AiGenerationRequest.query(trx)
+      .where('id', requestId)
+      .where('status', 'pending')
+      .where('processing_stage', 'provider_started')
+      .patch({
+        tool_operations_started: true,
         updated_at: new Date(),
       });
   }

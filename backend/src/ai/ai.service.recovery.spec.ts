@@ -3,25 +3,22 @@ import { ConfigService } from '@nestjs/config';
 import { Knex } from 'knex';
 import { AiContextService } from './ai-context.service';
 import { AiGenerationRequestService } from './ai-generation-request.service';
+import { AiToolExecutor } from './ai-tool.executor';
 import { AiService } from './ai.service';
 import { AiConversation } from './models/ai-conversation.model';
 import { AiGenerationRequest } from './models/ai-generation-request.model';
 import { AiMessage } from './models/ai-message.model';
 
-const mockGenerateContent = jest.fn();
+const mockResponsesCreate = jest.fn();
+const mockOpenAiClient = {
+  responses: {
+    create: (...args: unknown[]) => mockResponsesCreate(...args),
+  },
+};
 
-jest.mock('@google/genai', () => {
-  const actual = jest.requireActual('@google/genai');
-
-  return {
-    ...actual,
-    GoogleGenAI: jest.fn().mockImplementation(() => ({
-      models: {
-        generateContent: (...args: unknown[]) => mockGenerateContent(...args),
-      },
-    })),
-  };
-});
+function createTextResponse(output_text: string) {
+  return { output: [], output_text };
+}
 
 function createQuery<T>(result: T) {
   return Object.assign(Promise.resolve(result), {
@@ -30,9 +27,44 @@ function createQuery<T>(result: T) {
     whereNull: jest.fn().mockReturnThis(),
     whereRaw: jest.fn().mockReturnThis(),
     orderBy: jest.fn().mockReturnThis(),
+    limit: jest.fn().mockReturnThis(),
+    forUpdate: jest.fn().mockReturnThis(),
     insert: jest.fn().mockResolvedValue(result),
     patch: jest.fn().mockResolvedValue(1),
   });
+}
+
+function createFilteredHistoryQuery(
+  rows: Array<{
+    id: string;
+    role: string;
+    content: string;
+    created_at: Date;
+  }>,
+) {
+  let selectedRows = rows;
+  const query = {
+    where: jest.fn().mockReturnThis(),
+    whereRaw: jest.fn(
+      (_predicate: string, values: [Date, Date, string]) => {
+        const [beforeDate, equalDate, throughId] = values;
+        selectedRows = selectedRows.filter((row) => {
+          const createdAt = row.created_at.getTime();
+          return (
+            createdAt < beforeDate.getTime() ||
+            (createdAt === equalDate.getTime() &&
+              BigInt(row.id) <= BigInt(throughId))
+          );
+        });
+        return query;
+      },
+    ),
+    orderBy: jest.fn().mockReturnThis(),
+    limit: jest.fn((limit: number) =>
+      Promise.resolve(selectedRows.slice(0, limit)),
+    ),
+  };
+  return query;
 }
 
 function createClaimedRequest(): AiGenerationRequest {
@@ -55,7 +87,7 @@ function createClaimedRequest(): AiGenerationRequest {
 describe('AiService stale request recovery', () => {
   const trx = {};
   const config = {
-    getOrThrow: jest.fn().mockReturnValue('test-api-key'),
+    get: jest.fn().mockReturnValue(undefined),
   };
   const contextService = {
     getProjectContext: jest.fn(),
@@ -66,6 +98,9 @@ describe('AiService stale request recovery', () => {
     completeRequest: jest.fn(),
     failRequest: jest.fn(),
     failClaimedRequest: jest.fn(),
+  };
+  const toolExecutor = {
+    execute: jest.fn(),
   };
   let transactionCommitCount: number;
   let knex: { transaction: jest.Mock };
@@ -80,6 +115,7 @@ describe('AiService stale request recovery', () => {
     conversation?: unknown;
     targetMessage?: unknown;
     history?: unknown[];
+    historyQuery?: ReturnType<typeof createQuery<unknown>>;
   }): void {
     const conversationResult =
       options && 'conversation' in options
@@ -101,15 +137,17 @@ describe('AiService stale request recovery', () => {
         created_at: new Date('2026-01-01T00:00:01.000Z'),
       },
     );
-    historyLookup = createQuery(
-      options?.history ?? [
-        {
-          id: 'user-message-123',
-          role: 'user',
-          content: 'Original request',
-        },
-      ],
-    );
+    historyLookup =
+      options?.historyQuery ??
+      createQuery(
+        options?.history ?? [
+          {
+            id: 'user-message-123',
+            role: 'user',
+            content: 'Original request',
+          },
+        ],
+      );
     assistantInsert = createQuery({
       id: 'assistant-message-123',
     });
@@ -118,7 +156,7 @@ describe('AiService stale request recovery', () => {
       .spyOn(AiConversation, 'query')
       .mockReset()
       .mockReturnValueOnce(conversationLookup as never)
-      .mockReturnValueOnce(conversationUpdate as never);
+      .mockReturnValue(conversationUpdate as never);
     jest
       .spyOn(AiMessage, 'query')
       .mockReset()
@@ -129,7 +167,7 @@ describe('AiService stale request recovery', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    mockGenerateContent.mockReset();
+    mockResponsesCreate.mockReset();
     transactionCommitCount = 0;
     knex = {
       transaction: jest.fn(async (callback) => {
@@ -145,6 +183,7 @@ describe('AiService stale request recovery', () => {
     generationRequestService.completeRequest.mockResolvedValue(1);
     generationRequestService.failRequest.mockResolvedValue(1);
     generationRequestService.failClaimedRequest.mockResolvedValue(1);
+    toolExecutor.execute.mockReset().mockResolvedValue([]);
     contextService.getProjectContext.mockReset();
     setupRecoveryQueries();
 
@@ -153,6 +192,8 @@ describe('AiService stale request recovery', () => {
       knex as unknown as Knex,
       contextService as unknown as AiContextService,
       generationRequestService as unknown as AiGenerationRequestService,
+      toolExecutor as unknown as AiToolExecutor,
+      mockOpenAiClient as never,
     );
   });
 
@@ -162,9 +203,9 @@ describe('AiService stale request recovery', () => {
 
   it('reconstructs history through the original user message and generates after transition commit', async () => {
     const cutoff = new Date('2026-01-02T00:00:00.000Z');
-    mockGenerateContent.mockImplementationOnce(async () => {
+    mockResponsesCreate.mockImplementationOnce(async () => {
       expect(transactionCommitCount).toBe(1);
-      return { text: 'Recovered response' };
+      return createTextResponse('Recovered response');
     });
 
     await service.recoverClaimedRequest('request-123', cutoff);
@@ -180,15 +221,16 @@ describe('AiService stale request recovery', () => {
     expect(historyLookup.orderBy).toHaveBeenNthCalledWith(
       1,
       'created_at',
-      'asc',
+      'desc',
     );
-    expect(historyLookup.orderBy).toHaveBeenNthCalledWith(2, 'id', 'asc');
+    expect(historyLookup.orderBy).toHaveBeenNthCalledWith(2, 'id', 'desc');
+    expect(historyLookup.limit).toHaveBeenCalledWith(20);
     expect(
       generationRequestService.transitionToProviderStarted,
     ).toHaveBeenCalledWith(trx, 'request-123', cutoff);
-    expect(mockGenerateContent).toHaveBeenCalledWith(
+    expect(mockResponsesCreate).toHaveBeenCalledWith(
       expect.objectContaining({
-        contents: [{ role: 'user', parts: [{ text: 'Original request' }] }],
+        input: [{ role: 'user', content: 'Original request' }],
       }),
     );
     expect(generationRequestService.completeRequest).toHaveBeenCalledWith(
@@ -198,7 +240,78 @@ describe('AiService stale request recovery', () => {
     );
   });
 
-  it('does not call Gemini when the transition loses', async () => {
+  it('limits recovered history and excludes messages after the original request', async () => {
+    const originalMessageDate = new Date('2026-01-01T00:00:25.000Z');
+    const laterMessage = {
+      id: '26',
+      role: 'assistant',
+      content: 'Message after the original request',
+      created_at: new Date('2026-01-01T00:00:26.000Z'),
+    };
+    const newestMessages = Array.from({ length: 20 }, (_, index) => {
+      const sequence = 25 - index;
+      return {
+        id: String(sequence),
+        role: sequence === 25 || sequence % 2 === 1 ? 'user' : 'assistant',
+        content: sequence === 25 ? 'Original request' : `Message ${sequence}`,
+        created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, sequence)),
+      };
+    });
+    setupRecoveryQueries({
+      targetMessage: {
+        id: '25',
+        conversation_id: 'conversation-123',
+        role: 'user',
+        content: 'Original request',
+        created_at: originalMessageDate,
+      },
+      historyQuery: createFilteredHistoryQuery([
+        laterMessage,
+        ...newestMessages,
+      ]) as never,
+    });
+    generationRequestService.findById.mockResolvedValue(
+      Object.assign(createClaimedRequest(), { user_message_id: '25' }),
+    );
+    mockResponsesCreate.mockResolvedValue(
+      createTextResponse('Recovered response'),
+    );
+
+    await service.recoverClaimedRequest(
+      'request-123',
+      new Date('2026-01-02T00:00:00.000Z'),
+    );
+
+    expect(historyLookup.whereRaw).toHaveBeenCalledWith(
+      '(created_at < ? OR (created_at = ? AND id <= ?))',
+      [originalMessageDate, originalMessageDate, '25'],
+    );
+    expect(historyLookup.orderBy).toHaveBeenNthCalledWith(
+      1,
+      'created_at',
+      'desc',
+    );
+    expect(historyLookup.orderBy).toHaveBeenNthCalledWith(2, 'id', 'desc');
+    expect(historyLookup.limit).toHaveBeenCalledWith(20);
+    const providerInput = mockResponsesCreate.mock.calls[0][0]
+      .input as Array<{ role: string; content: string }>;
+    expect(providerInput).toHaveLength(19);
+    expect(providerInput[0].content).toBe('Message 7');
+    expect(providerInput.at(-1)).toEqual({
+      role: 'user',
+      content: 'Original request',
+    });
+    expect(
+      providerInput.some((item) => item.content === laterMessage.content),
+    ).toBe(false);
+    expect(providerInput.map((item) => item.content)).toEqual(
+      Array.from({ length: 19 }, (_, index) =>
+        index === 18 ? 'Original request' : `Message ${index + 7}`,
+      ),
+    );
+  });
+
+  it('does not call OpenAI when the transition loses', async () => {
     generationRequestService.transitionToProviderStarted.mockResolvedValueOnce(
       false,
     );
@@ -208,12 +321,12 @@ describe('AiService stale request recovery', () => {
       new Date('2026-01-02T00:00:00.000Z'),
     );
 
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
     expect(generationRequestService.completeRequest).not.toHaveBeenCalled();
     expect(generationRequestService.failRequest).not.toHaveBeenCalled();
   });
 
-  it('does not call Gemini when the transition transaction fails', async () => {
+  it('does not call OpenAI when the transition transaction fails', async () => {
     const commitError = new Error('Transition commit outcome uncertain');
     knex.transaction.mockRejectedValueOnce(commitError);
 
@@ -224,12 +337,12 @@ describe('AiService stale request recovery', () => {
       ),
     ).rejects.toBe(commitError);
 
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
     expect(generationRequestService.completeRequest).not.toHaveBeenCalled();
     expect(generationRequestService.failRequest).not.toHaveBeenCalled();
   });
 
-  it('marks permanently missing conversation data failed without calling Gemini', async () => {
+  it('marks permanently missing conversation data failed without calling OpenAI', async () => {
     setupRecoveryQueries({ conversation: null });
 
     await service.recoverClaimedRequest(
@@ -245,7 +358,7 @@ describe('AiService stale request recovery', () => {
     expect(
       generationRequestService.transitionToProviderStarted,
     ).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
   it('leaves transient preparation errors retryable', async () => {
@@ -271,7 +384,7 @@ describe('AiService stale request recovery', () => {
     expect(
       generationRequestService.transitionToProviderStarted,
     ).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
   it.each([HttpStatus.REQUEST_TIMEOUT, HttpStatus.TOO_MANY_REQUESTS])(
@@ -302,7 +415,7 @@ describe('AiService stale request recovery', () => {
       expect(
         generationRequestService.transitionToProviderStarted,
       ).not.toHaveBeenCalled();
-      expect(mockGenerateContent).not.toHaveBeenCalled();
+      expect(mockResponsesCreate).not.toHaveBeenCalled();
     },
   );
 
@@ -332,6 +445,6 @@ describe('AiService stale request recovery', () => {
     expect(
       generationRequestService.transitionToProviderStarted,
     ).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 });

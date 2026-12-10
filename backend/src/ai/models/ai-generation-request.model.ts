@@ -12,6 +12,7 @@ export class AiGenerationRequest extends Model {
   assistant_message_id!: string | null;
   status!: 'pending' | 'completed' | 'failed';
   processing_stage!: AiGenerationProcessingStage | null;
+  tool_operations_started!: boolean;
   error_code!: string | null;
   created_at!: Date;
   updated_at!: Date;

@@ -54,6 +54,14 @@ export class ProjectsController {
     return this.projectsService.softDelete(user.sub, id);
   }
 
+  @Get(':id/eligible-members')
+  findEligibleMembers(
+    @CurrentUser() user: JwtPayload,
+    @Param('id') id: string,
+  ) {
+    return this.projectsService.findEligibleMembers(user.sub, id);
+  }
+
   @Post(':id/members')
   addMember(
     @CurrentUser() user: JwtPayload,

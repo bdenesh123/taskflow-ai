@@ -34,7 +34,10 @@ export class AiContextService {
       userId,
       projectId,
     );
-    const tasks = await this.tasksService.findAllForProject(userId, projectId);
+    const taskContext = await this.tasksService.findAiTasksForProject(
+      userId,
+      projectId,
+    );
 
     return {
       id: project.id,
@@ -42,19 +45,14 @@ export class AiContextService {
       description: project.description,
       status: project.status,
       due_date: project.due_date,
-      tasks: tasks.map((task) => ({
+      tasks: taskContext.tasks.map((task) => ({
         id: task.id,
         title: task.title,
         description: task.description,
         status: task.status,
         priority: task.priority,
         due_date: task.due_date,
-        assignee_name:
-          (
-            task as typeof task & {
-              assignee?: { name?: string };
-            }
-          ).assignee?.name ?? null,
+        assignee_name: task.assignee_name,
       })),
     };
   }

@@ -41,6 +41,7 @@ function createListQuery(result: AiGenerationRequest[]) {
 function createUpdateQuery(result = 1) {
   return Object.assign(Promise.resolve(result), {
     where: jest.fn().mockReturnThis(),
+    whereIn: jest.fn().mockReturnThis(),
     patch: jest.fn().mockResolvedValue(result),
   });
 }
@@ -63,6 +64,7 @@ function createRequest(
     user_message_id: 'user-message-123',
     assistant_message_id: 'assistant-message-123',
     status: 'completed',
+    tool_operations_started: false,
     error_code: null,
     created_at: new Date(),
     updated_at: new Date(),
@@ -296,6 +298,60 @@ describe('AiGenerationRequestService', () => {
       status: 'failed',
       processing_stage: null,
       error_code: 'provider_error',
+      updated_at: expect.any(Date),
+    });
+  });
+
+  it('claims a retry only from an eligible failed request without tool operations', async () => {
+    const trx = {} as Knex.Transaction;
+    const queryBuilder = createUpdateQuery();
+    const querySpy = jest
+      .spyOn(AiGenerationRequest, 'query')
+      .mockReturnValue(queryBuilder as never);
+
+    await expect(service.claimTransientRetry(trx, 'request-123')).resolves.toBe(
+      1,
+    );
+
+    expect(querySpy).toHaveBeenCalledWith(trx);
+    expect(queryBuilder.where).toHaveBeenCalledWith('id', 'request-123');
+    expect(queryBuilder.where).toHaveBeenCalledWith('status', 'failed');
+    expect(queryBuilder.where).toHaveBeenCalledWith(
+      'tool_operations_started',
+      false,
+    );
+    expect(queryBuilder.whereIn).toHaveBeenCalledWith('error_code', [
+      'provider_unavailable',
+      'rate_limited',
+    ]);
+    expect(queryBuilder.patch).toHaveBeenCalledWith({
+      status: 'pending',
+      processing_stage: 'claimed',
+      error_code: null,
+      updated_at: expect.any(Date),
+    });
+  });
+
+  it('marks tool operations before they execute', async () => {
+    const trx = {} as Knex.Transaction;
+    const queryBuilder = createUpdateQuery();
+    const querySpy = jest
+      .spyOn(AiGenerationRequest, 'query')
+      .mockReturnValue(queryBuilder as never);
+
+    await expect(
+      service.markToolOperationsStarted(trx, 'request-123'),
+    ).resolves.toBe(1);
+
+    expect(querySpy).toHaveBeenCalledWith(trx);
+    expect(queryBuilder.where).toHaveBeenCalledWith('id', 'request-123');
+    expect(queryBuilder.where).toHaveBeenCalledWith('status', 'pending');
+    expect(queryBuilder.where).toHaveBeenCalledWith(
+      'processing_stage',
+      'provider_started',
+    );
+    expect(queryBuilder.patch).toHaveBeenCalledWith({
+      tool_operations_started: true,
       updated_at: expect.any(Date),
     });
   });

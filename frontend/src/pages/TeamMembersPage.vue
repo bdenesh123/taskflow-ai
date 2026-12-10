@@ -1,89 +1,21 @@
 <script setup lang="ts">
 import { onMounted, ref, computed } from "vue";
 
-import {
-  getProjects,
-  getProjectMembers,
-  type Project,
-} from "../../api/projects";
+import { useTeamMembersData } from "../composables/useTeamMembersData";
 
-import type { ProjectMember } from "../../api/projects";
-
-// Team member data structure
-interface TeamMemberSummary {
-  user_id: string;
-  name: string;
-  email: string;
-  projects: {
-    id: string;
-    name: string;
-    role: string;
-    joined_at: string;
-  }[];
-}
-
-// Page data
-const projects = ref<Project[]>([]);
-const teamMembers = ref<TeamMemberSummary[]>([]);
-
-// Loading and error states
-const isLoading = ref(true);
-const pageError = ref("");
-
-// Fetch team members across all projects
-async function loadTeamMembers() {
-  isLoading.value = true;
-  pageError.value = "";
-  projects.value = [];
-  teamMembers.value = [];
-
-  try {
-    projects.value = await getProjects();
-
-    const memberResults = await Promise.allSettled(
-      projects.value.map((project) => getProjectMembers(project.id)),
-    );
-
-    const membersMap = new Map<string, TeamMemberSummary>();
-
-    memberResults.forEach((result, index) => {
-      if (result.status !== "fulfilled") {
-        return;
-      }
-
-      const project = projects.value[index];
-
-      result.value.forEach((member: ProjectMember) => {
-        if (!membersMap.has(member.user_id)) {
-          membersMap.set(member.user_id, {
-            user_id: member.user_id,
-            name: member.name,
-            email: member.email,
-            projects: [],
-          });
-        }
-
-        membersMap.get(member.user_id)!.projects.push({
-          id: project.id,
-          name: project.name,
-          role: member.role,
-          joined_at: member.joined_at,
-        });
-      });
-    });
-
-    teamMembers.value = Array.from(membersMap.values());
-
-    if (memberResults.some((result) => result.status === "rejected")) {
-      pageError.value = "Some project members could not be loaded.";
-    }
-  } catch (error) {
-    console.error("Failed to load team members:", error);
-    pageError.value = "Unable to load team members.";
-  } finally {
-    isLoading.value = false;
-  }
-}
+const {
+  projects,
+  teamMembers,
+  isLoadingProjects,
+  isLoading,
+  projectsError,
+  failedMemberProjects,
+  retryingMemberProjects,
+  hasMemberLoadErrors,
+  isAllMemberRequestsFailed,
+  loadTeamMembers,
+  retryFailedMemberProjects,
+} = useTeamMembersData();
 
 // Summary statistics
 const totalMembers = computed(() => teamMembers.value.length);
@@ -120,11 +52,21 @@ onMounted(loadTeamMembers);
         <p class="text-sm text-muted">Total team members</p>
 
         <p class="mt-4 text-3xl font-semibold">
-          {{ isLoading ? "—" : totalMembers }}
+          {{
+            isLoading || projectsError || isAllMemberRequestsFailed
+              ? "—"
+              : totalMembers
+          }}
         </p>
 
         <p class="mt-2 text-xs text-muted">
-          Unique members across your projects
+          {{
+            projectsError || isAllMemberRequestsFailed
+              ? "Unavailable"
+              : hasMemberLoadErrors
+                ? "Partial count from loaded projects"
+                : "Unique members across your projects"
+          }}
         </p>
       </article>
     </section>
@@ -178,6 +120,38 @@ onMounted(loadTeamMembers);
         </div>
       </div>
 
+      <div
+        v-if="hasMemberLoadErrors && !isLoading"
+        role="alert"
+        class="mb-4 rounded-2xl border border-amber-500/30 bg-amber-500/5 p-5 text-sm"
+      >
+        <p class="font-medium">
+          {{
+            isAllMemberRequestsFailed
+              ? "Members could not be loaded for any project."
+              : "Member data is incomplete. Some project members are unavailable."
+          }}
+        </p>
+        <p class="mt-2 text-muted">Could not load:</p>
+        <ul class="mt-1 list-inside list-disc text-muted">
+          <li v-for="project in failedMemberProjects" :key="project.id">
+            {{ project.name }}
+          </li>
+        </ul>
+        <button
+          type="button"
+          class="mt-3 rounded-lg border border-border px-3 py-2 font-medium transition hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60"
+          :disabled="retryingMemberProjects"
+          @click="retryFailedMemberProjects"
+        >
+          {{
+            retryingMemberProjects
+              ? "Retrying failed projects..."
+              : "Retry failed projects"
+          }}
+        </button>
+      </div>
+
       <!-- Loading state -->
       <div
         v-if="isLoading"
@@ -186,12 +160,27 @@ onMounted(loadTeamMembers);
         Loading team members...
       </div>
 
-      <!-- Error state -->
+      <!-- Project-list error state -->
       <div
-        v-else-if="pageError"
+        v-else-if="projectsError"
         class="rounded-2xl border border-border bg-surface p-10 text-center text-sm text-red-500"
       >
-        {{ pageError }}
+        <p>{{ projectsError }}</p>
+        <button
+          type="button"
+          class="mt-4 rounded-lg border border-border px-4 py-2 font-medium transition hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60"
+          :disabled="isLoadingProjects"
+          @click="loadTeamMembers"
+        >
+          {{ isLoadingProjects ? "Loading projects..." : "Retry loading projects" }}
+        </button>
+      </div>
+
+      <div
+        v-else-if="isAllMemberRequestsFailed"
+        class="rounded-2xl border border-border bg-surface p-10 text-center text-sm text-red-500"
+      >
+        No member data is available until a project request succeeds.
       </div>
 
       <!-- Empty state -->
@@ -199,9 +188,19 @@ onMounted(loadTeamMembers);
         v-else-if="teamMembers.length === 0"
         class="rounded-2xl border border-border bg-surface p-10 text-center"
       >
-        <h3 class="font-semibold">No team members found</h3>
+        <h3 class="font-semibold">
+          {{
+            hasMemberLoadErrors
+              ? "No team members found in the projects that loaded"
+              : "No team members found"
+          }}
+        </h3>
         <p class="mt-2 text-sm text-muted">
-          Members from your projects will appear here.
+          {{
+            hasMemberLoadErrors
+              ? "Other project member data could not be loaded."
+              : "Members from your projects will appear here."
+          }}
         </p>
       </div>
 

@@ -3,32 +3,84 @@ import { ConfigService } from '@nestjs/config';
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
   InternalServerErrorException,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { ApiError, GoogleGenAI } from '@google/genai';
+import OpenAI, { APIError } from 'openai';
 import { KNEX_CONNECTION } from '../database/database.constants';
+import { OPENAI_CLIENT } from './ai-client.provider';
 import { AiConversation } from './models/ai-conversation.model';
 import { AiGenerationRequest } from './models/ai-generation-request.model';
 import { AiMessage } from './models/ai-message.model';
 import { AiContextService } from './ai-context.service';
 import { AiGenerationRequestService } from './ai-generation-request.service';
+import { AiToolExecutor } from './ai-tool.executor';
 import { createAiRequestFingerprint } from './ai-request-fingerprint';
 import { AiService } from './ai.service';
+import { getProjectDetailsDeclaration } from './tools/project-tools';
+import { getTasksDeclaration } from './tools/task-tools';
 
-const mockGenerateContent = jest.fn();
+const mockResponsesCreate = jest.fn();
 const generalSystemInstruction =
   'You are Taskflow AI. Give concise, practical responses. Prefer short paragraphs and bullet points. Avoid unnecessary introductions, repetition, and lengthy explanations. Provide detailed explanations only when requested.';
 const testIdempotencyKey = 'test-idempotency-key';
+const aiTools = [getTasksDeclaration, getProjectDetailsDeclaration];
+const mockOpenAiClient = {
+  responses: {
+    create: (...args: unknown[]) => mockResponsesCreate(...args),
+  },
+};
+
+function createFunctionCallResponse(
+  functionCalls: Array<{
+    id?: string;
+    name?: string;
+    args?: Record<string, unknown>;
+    arguments?: string;
+  }>,
+) {
+  return {
+    output: functionCalls.map((functionCall) => ({
+      id: 'function-call-item',
+      type: 'function_call',
+      call_id: functionCall.id,
+      name: functionCall.name,
+      arguments: functionCall.arguments ?? JSON.stringify(functionCall.args),
+    })),
+  };
+}
+
+function createTextResponse(output_text: string) {
+  return { output: [], output_text };
+}
+
+function createRequest(
+  input: OpenAI.Responses.ResponseInput,
+  instructions = generalSystemInstruction,
+) {
+  return {
+    model: 'gpt-6-luna',
+    input,
+    instructions,
+    max_output_tokens: 200,
+    tools: aiTools,
+  };
+}
 
 function createQueryBuilder(result: unknown) {
   return Object.assign(Promise.resolve(result), {
+    select: jest.fn().mockReturnThis(),
     insert: jest.fn().mockResolvedValue(result),
     findById: jest.fn().mockReturnThis(),
     where: jest.fn().mockReturnThis(),
     whereNull: jest.fn().mockReturnThis(),
     whereRaw: jest.fn().mockReturnThis(),
     orderBy: jest.fn().mockReturnThis(),
+    limit: jest.fn().mockReturnThis(),
+    forUpdate: jest.fn().mockReturnThis(),
+    delete: jest.fn().mockReturnThis(),
     patch: jest.fn().mockResolvedValue(1),
   });
 }
@@ -41,32 +93,20 @@ function createExistingRequest(
     user_id: 'user-123',
     idempotency_key: testIdempotencyKey,
     request_hash: createAiRequestFingerprint({
-      message: 'Hello Gemini',
+      message: 'Hello OpenAI',
       conversation_id: 'conversation-replay',
     }),
     conversation_id: 'conversation-replay',
     user_message_id: 'user-message-replay',
     assistant_message_id: 'assistant-message-replay',
     status: 'completed',
+    tool_operations_started: false,
     error_code: null,
     created_at: new Date(),
     updated_at: new Date(),
     ...overrides,
   });
 }
-
-jest.mock('@google/genai', () => {
-  const actual = jest.requireActual('@google/genai');
-
-  return {
-    ...actual,
-    GoogleGenAI: jest.fn().mockImplementation(() => ({
-      models: {
-        generateContent: (...args: unknown[]) => mockGenerateContent(...args),
-      },
-    })),
-  };
-});
 
 describe('AiService', () => {
   let service: AiService;
@@ -77,18 +117,24 @@ describe('AiService', () => {
   let defaultConversationUpdateQuery: ReturnType<typeof createQueryBuilder>;
   let defaultAssistantMessageInsertQuery: ReturnType<typeof createQueryBuilder>;
   const mockConfigService = {
-    getOrThrow: jest.fn().mockReturnValue('test-api-key'),
+    get: jest.fn().mockReturnValue(undefined),
   };
   const mockAiContextService = {
     getProjectContext: jest.fn(),
   };
   const mockAiGenerationRequestService = {
     claimRequest: jest.fn(),
+    claimTransientRetry: jest.fn(),
     transitionToProviderStarted: jest.fn(),
+    markToolOperationsStarted: jest.fn(),
     completeRequest: jest.fn(),
     failRequest: jest.fn(),
     findByIdempotencyKey: jest.fn(),
+    findById: jest.fn(),
     evaluateExistingRequest: jest.fn(),
+  };
+  const mockAiToolExecutor = {
+    execute: jest.fn(),
   };
   const mockTrx = {};
   const transactionRunner = async (
@@ -113,28 +159,36 @@ describe('AiService', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
-    mockGenerateContent.mockReset();
+    mockResponsesCreate.mockReset();
     transactionCompleted = false;
     transactionInProgress = false;
     transactionCommitCount = 0;
     transactionRollbackCount = 0;
     mockKnex.transaction.mockReset().mockImplementation(transactionRunner);
-    mockConfigService.getOrThrow.mockReturnValue('test-api-key');
+    mockConfigService.get.mockReturnValue(undefined);
     mockAiContextService.getProjectContext.mockReset();
     mockAiGenerationRequestService.findByIdempotencyKey
       .mockReset()
       .mockResolvedValue(undefined);
+    mockAiGenerationRequestService.findById.mockReset();
     mockAiGenerationRequestService.claimRequest
       .mockReset()
       .mockResolvedValue({ id: 'generation-request-123' });
+    mockAiGenerationRequestService.claimTransientRetry
+      .mockReset()
+      .mockResolvedValue(1);
     mockAiGenerationRequestService.transitionToProviderStarted
       .mockReset()
       .mockResolvedValue(true);
+    mockAiGenerationRequestService.markToolOperationsStarted
+      .mockReset()
+      .mockResolvedValue(1);
     mockAiGenerationRequestService.completeRequest
       .mockReset()
       .mockResolvedValue(1);
     mockAiGenerationRequestService.failRequest.mockReset().mockResolvedValue(1);
     mockAiGenerationRequestService.evaluateExistingRequest.mockReset();
+    mockAiToolExecutor.execute.mockReset().mockResolvedValue([]);
 
     defaultConversationUpdateQuery = createQueryBuilder(1);
     jest
@@ -157,7 +211,7 @@ describe('AiService', () => {
       )
       .mockReturnValueOnce(
         createQueryBuilder([
-          { role: 'user', content: 'Hello Gemini' },
+          { role: 'user', content: 'Hello OpenAI' },
         ]) as never,
       )
       .mockReturnValueOnce(defaultAssistantMessageInsertQuery as never)
@@ -173,6 +227,8 @@ describe('AiService', () => {
           provide: AiGenerationRequestService,
           useValue: mockAiGenerationRequestService,
         },
+        { provide: AiToolExecutor, useValue: mockAiToolExecutor },
+        { provide: OPENAI_CLIENT, useValue: mockOpenAiClient },
       ],
     }).compile();
 
@@ -187,8 +243,230 @@ describe('AiService', () => {
     expect(service).toBeDefined();
   });
 
-  it('should generate a response with Gemini', async () => {
-    mockGenerateContent.mockImplementationOnce(async () => {
+  it("lists only the authenticated user's active conversations in update order", async () => {
+    const conversations = [
+      {
+        id: '9007199254740993',
+        title: 'Recent',
+        project_id: '9007199254740994',
+        updated_at: new Date('2026-12-08T10:00:00.000Z'),
+      },
+      {
+        id: '9007199254740992',
+        title: 'Older',
+        project_id: null,
+        updated_at: new Date('2026-12-07T10:00:00.000Z'),
+      },
+    ];
+    const query = createQueryBuilder(conversations);
+    const querySpy = jest
+      .spyOn(AiConversation, 'query')
+      .mockReset()
+      .mockReturnValue(query as never);
+
+    await expect(service.listConversations('user-123')).resolves.toBe(
+      conversations,
+    );
+
+    expect(querySpy).toHaveBeenCalledWith(mockKnex);
+    expect(query.select).toHaveBeenCalledWith(
+      'id',
+      'title',
+      'project_id',
+      'updated_at',
+    );
+    expect(query.where).toHaveBeenCalledWith('user_id', 'user-123');
+    expect(query.whereNull).toHaveBeenCalledWith('deleted_at');
+    expect(query.orderBy).toHaveBeenCalledWith('updated_at', 'desc');
+    expect(conversations[0].id).toBe('9007199254740993');
+  });
+
+  it('retrieves a conversation with messages in chronological order', async () => {
+    const conversation = Object.assign(new AiConversation(), {
+      id: '9007199254740993',
+      title: 'History',
+      project_id: '9007199254740994',
+      created_at: new Date('2026-12-07T10:00:00.000Z'),
+      updated_at: new Date('2026-12-08T10:00:00.000Z'),
+    });
+    const messages = [
+      Object.assign(new AiMessage(), {
+        id: '9007199254740995',
+        role: 'user',
+        content: 'Hello',
+        created_at: new Date('2026-12-08T10:00:00.000Z'),
+      }),
+    ];
+    const conversationQuery = createQueryBuilder(conversation);
+    const messageQuery = createQueryBuilder(messages);
+    const querySpy = jest
+      .spyOn(AiConversation, 'query')
+      .mockReset()
+      .mockReturnValueOnce(conversationQuery as never);
+    const messageQuerySpy = jest
+      .spyOn(AiMessage, 'query')
+      .mockReset()
+      .mockReturnValueOnce(messageQuery as never);
+
+    await expect(
+      service.getConversation('user-123', '9007199254740993'),
+    ).resolves.toEqual({
+      id: '9007199254740993',
+      title: 'History',
+      project_id: '9007199254740994',
+      created_at: conversation.created_at,
+      updated_at: conversation.updated_at,
+      messages,
+    });
+
+    expect(querySpy).toHaveBeenCalledWith(mockTrx);
+    expect(conversationQuery.findById).toHaveBeenCalledWith('9007199254740993');
+    expect(conversationQuery.where).toHaveBeenCalledWith('user_id', 'user-123');
+    expect(conversationQuery.whereNull).toHaveBeenCalledWith('deleted_at');
+    expect(conversationQuery.forUpdate).toHaveBeenCalledTimes(1);
+    expect(messageQuerySpy).toHaveBeenCalledWith(mockTrx);
+    expect(messageQuery.select).toHaveBeenCalledWith(
+      'id',
+      'role',
+      'content',
+      'created_at',
+    );
+    expect(messageQuery.where).toHaveBeenCalledWith(
+      'conversation_id',
+      '9007199254740993',
+    );
+    expect(messageQuery.orderBy).toHaveBeenNthCalledWith(
+      1,
+      'created_at',
+      'asc',
+    );
+    expect(messageQuery.orderBy).toHaveBeenNthCalledWith(2, 'id', 'asc');
+  });
+
+  it('returns not found when there is no active conversation owned by the user', async () => {
+    const query = createQueryBuilder(undefined);
+    jest
+      .spyOn(AiConversation, 'query')
+      .mockReset()
+      .mockReturnValueOnce(query as never);
+
+    await expect(
+      service.getConversation('user-123', '123'),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
+    expect(query.where).toHaveBeenCalledWith('user_id', 'user-123');
+    expect(query.whereNull).toHaveBeenCalledWith('deleted_at');
+  });
+
+  it('rechecks and row-locks an existing conversation before claiming a request', async () => {
+    const initialLookup = createQueryBuilder({
+      id: 'conversation-123',
+      project_id: null,
+    });
+    const lockedLookup = createQueryBuilder(undefined);
+    jest
+      .spyOn(AiConversation, 'query')
+      .mockReset()
+      .mockReturnValueOnce(initialLookup as never)
+      .mockReturnValueOnce(lockedLookup as never);
+    const messageQuerySpy = jest.spyOn(AiMessage, 'query').mockReset();
+
+    await expect(
+      service.generateResponse(
+        'user-123',
+        { conversation_id: 'conversation-123', message: 'Continue' },
+        testIdempotencyKey,
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
+    expect(lockedLookup.forUpdate).toHaveBeenCalledTimes(1);
+    expect(lockedLookup.where).toHaveBeenCalledWith('user_id', 'user-123');
+    expect(mockAiGenerationRequestService.claimRequest).not.toHaveBeenCalled();
+    expect(messageQuerySpy).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
+  });
+
+  it('does not start a provider request when the conversation is deleted before transition', async () => {
+    const conversationInsert = createQueryBuilder({
+      id: 'conversation-123',
+      project_id: null,
+    });
+    const deletedConversationLookup = createQueryBuilder(undefined);
+    jest
+      .spyOn(AiConversation, 'query')
+      .mockReset()
+      .mockReturnValueOnce(conversationInsert as never)
+      .mockReturnValueOnce(deletedConversationLookup as never);
+    jest
+      .spyOn(AiMessage, 'query')
+      .mockReset()
+      .mockReturnValueOnce(
+        createQueryBuilder({ id: 'user-message-123' }) as never,
+      )
+      .mockReturnValueOnce(
+        createQueryBuilder([
+          { role: 'user', content: 'Start a request' },
+        ]) as never,
+      );
+
+    await expect(
+      service.generateResponse(
+        'user-123',
+        { message: 'Start a request' },
+        testIdempotencyKey,
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
+    expect(deletedConversationLookup.forUpdate).toHaveBeenCalledTimes(1);
+    expect(mockAiGenerationRequestService.claimRequest).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(
+      mockAiGenerationRequestService.transitionToProviderStarted,
+    ).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-numeric conversation IDs without querying the database', async () => {
+    const querySpy = jest.spyOn(AiConversation, 'query').mockReset();
+
+    await expect(
+      service.getConversation('user-123', 'not-a-number'),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('permanently deletes an owned conversation in a row-locked transaction', async () => {
+    const conversation = Object.assign(new AiConversation(), {
+      id: '123',
+      user_id: 'user-123',
+      deleted_at: null,
+    });
+    const lockQuery = createQueryBuilder(conversation);
+    const deleteQuery = createQueryBuilder(1);
+    const querySpy = jest
+      .spyOn(AiConversation, 'query')
+      .mockReset()
+      .mockReturnValueOnce(lockQuery as never)
+      .mockReturnValueOnce(deleteQuery as never);
+
+    await expect(service.deleteConversation('user-123', '123')).resolves.toBe(
+      undefined,
+    );
+
+    expect(mockKnex.transaction).toHaveBeenCalledTimes(1);
+    expect(querySpy).toHaveBeenNthCalledWith(1, mockTrx);
+    expect(lockQuery.where).toHaveBeenCalledWith('user_id', 'user-123');
+    expect(lockQuery.whereNull).toHaveBeenCalledWith('deleted_at');
+    expect(lockQuery.forUpdate).toHaveBeenCalledTimes(1);
+    expect(deleteQuery.delete).toHaveBeenCalledTimes(1);
+    expect(deleteQuery.where).toHaveBeenCalledWith('id', '123');
+    expect(deleteQuery.where).toHaveBeenCalledWith('user_id', 'user-123');
+  });
+
+  it('should generate a response with OpenAI', async () => {
+    mockResponsesCreate.mockImplementationOnce(async () => {
       expect(transactionCompleted).toBe(true);
       expect(transactionInProgress).toBe(false);
       expect(transactionCommitCount).toBe(2);
@@ -196,37 +474,30 @@ describe('AiService', () => {
       expect(
         mockAiGenerationRequestService.transitionToProviderStarted.mock
           .invocationCallOrder[0],
-      ).toBeLessThan(mockGenerateContent.mock.invocationCallOrder[0]);
-      return { text: 'Gemini response' };
+      ).toBeLessThan(mockResponsesCreate.mock.invocationCallOrder[0]);
+      return createTextResponse('OpenAI response');
     });
 
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
     ).resolves.toEqual({
       conversation_id: 'conversation-123',
-      response: 'Gemini response',
+      response: 'OpenAI response',
     });
 
-    expect(mockConfigService.getOrThrow).toHaveBeenCalledWith('GEMINI_API_KEY');
-    expect(GoogleGenAI).toHaveBeenCalledTimes(1);
-    expect(GoogleGenAI).toHaveBeenCalledWith({ apiKey: 'test-api-key' });
-    expect(mockGenerateContent).toHaveBeenCalledWith({
-      model: 'gemini-3.8-flash',
-      contents: [{ role: 'user', parts: [{ text: 'Hello Gemini' }] }],
-      config: {
-        systemInstruction: generalSystemInstruction,
-        maxOutputTokens: 300,
-      },
-    });
+    expect(mockConfigService.get).toHaveBeenCalledWith('OPENAI_MODEL');
+    expect(mockResponsesCreate).toHaveBeenCalledWith(
+      createRequest([{ role: 'user', content: 'Hello OpenAI' }]),
+    );
     expect(mockAiContextService.getProjectContext).not.toHaveBeenCalled();
     expect(defaultAssistantMessageInsertQuery.insert).toHaveBeenCalledWith({
       conversation_id: 'conversation-123',
       role: 'assistant',
-      content: 'Gemini response',
+      content: 'OpenAI response',
       created_at: expect.any(Date),
     });
     expect(defaultConversationUpdateQuery.where).toHaveBeenCalledWith({
@@ -243,12 +514,319 @@ describe('AiService', () => {
     );
     expect(
       mockAiGenerationRequestService.transitionToProviderStarted,
-    ).toHaveBeenCalledWith(mockTrx, 'generation-request-123');
+    ).toHaveBeenCalledWith(mockTrx, 'generation-request-123', undefined);
     expect(mockKnex.transaction).toHaveBeenCalledTimes(3);
   });
 
-  it('does not call Gemini when the provider transition loses and the request is pending', async () => {
-    const message = 'Hello Gemini';
+  it('executes a function call and sends its result before persisting final text', async () => {
+    const functionCall = {
+      id: 'call-1',
+      name: 'get_tasks',
+      args: { projectId: '789' },
+    };
+    const tasks = [{ id: 'task-123', title: 'Review release' }];
+    mockResponsesCreate
+      .mockResolvedValueOnce(createFunctionCallResponse([functionCall]))
+      .mockResolvedValueOnce(createTextResponse('There is one active task.'));
+    mockAiToolExecutor.execute.mockResolvedValueOnce(tasks);
+
+    await expect(
+      service.generateResponse(
+        'authenticated-user-123',
+        { message: 'Hello OpenAI' },
+        testIdempotencyKey,
+      ),
+    ).resolves.toEqual({
+      conversation_id: 'conversation-123',
+      response: 'There is one active task.',
+    });
+
+    expect(mockAiToolExecutor.execute).toHaveBeenCalledWith(
+      'authenticated-user-123',
+      'get_tasks',
+      { projectId: '789' },
+    );
+    expect(mockResponsesCreate).toHaveBeenNthCalledWith(
+      2,
+      createRequest([
+        {
+          role: 'user',
+          content: 'Hello OpenAI',
+        },
+        {
+          id: 'function-call-item',
+          type: 'function_call',
+          call_id: 'call-1',
+          name: 'get_tasks',
+          arguments: JSON.stringify({ projectId: '789' }),
+        },
+        {
+          type: 'function_call_output',
+          call_id: 'call-1',
+          output: JSON.stringify(tasks),
+        },
+      ]),
+    );
+    expect(defaultAssistantMessageInsertQuery.insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: 'There is one active task.',
+      }),
+    );
+  });
+
+  it('executes get_project_details through the tool executor', async () => {
+    const project = {
+      id: '789',
+      name: 'Website redesign',
+      description: 'Refresh the marketing site',
+      status: 'active',
+      due_date: '2026-12-31',
+    };
+    mockResponsesCreate
+      .mockResolvedValueOnce(
+        createFunctionCallResponse([
+          {
+            id: 'project-call',
+            name: 'get_project_details',
+            args: { projectId: '789' },
+          },
+        ]),
+      )
+      .mockResolvedValueOnce(createTextResponse('The project is active.'));
+    mockAiToolExecutor.execute.mockResolvedValueOnce(project);
+
+    await expect(
+      service.generateResponse(
+        'authenticated-user-789',
+        { message: 'Tell me about project 789' },
+        testIdempotencyKey,
+      ),
+    ).resolves.toMatchObject({ response: 'The project is active.' });
+
+    expect(mockAiToolExecutor.execute).toHaveBeenCalledWith(
+      'authenticated-user-789',
+      'get_project_details',
+      { projectId: '789' },
+    );
+    expect(mockResponsesCreate.mock.calls[1][0].input).toContainEqual({
+      type: 'function_call_output',
+      call_id: 'project-call',
+      output: JSON.stringify(project),
+    });
+  });
+
+  it('executes multiple function calls sequentially in one model response', async () => {
+    const functionCalls = [
+      {
+        id: 'call-1',
+        name: 'get_tasks',
+        args: { projectId: '123' },
+      },
+      {
+        id: 'call-2',
+        name: 'get_tasks',
+        args: { projectId: '456' },
+      },
+    ];
+    const executionOrder: string[] = [];
+    mockResponsesCreate
+      .mockResolvedValueOnce(createFunctionCallResponse(functionCalls))
+      .mockResolvedValueOnce(createTextResponse('I checked both projects.'));
+    mockAiToolExecutor.execute.mockImplementation(
+      async (
+        _userId: string,
+        _toolName: string,
+        args: { projectId: string },
+      ) => {
+        executionOrder.push(args.projectId);
+        return { projectId: args.projectId };
+      },
+    );
+
+    await service.generateResponse(
+      'user-123',
+      { message: 'Check projects 123 and 456' },
+      testIdempotencyKey,
+    );
+
+    expect(executionOrder).toEqual(['123', '456']);
+    expect(mockAiToolExecutor.execute).toHaveBeenNthCalledWith(
+      1,
+      'user-123',
+      'get_tasks',
+      { projectId: '123' },
+    );
+    expect(mockAiToolExecutor.execute).toHaveBeenNthCalledWith(
+      2,
+      'user-123',
+      'get_tasks',
+      { projectId: '456' },
+    );
+    expect(mockResponsesCreate.mock.calls[1][0].input.slice(1)).toEqual([
+      ...createFunctionCallResponse(functionCalls).output,
+      {
+        type: 'function_call_output',
+        call_id: 'call-1',
+        output: JSON.stringify({ projectId: '123' }),
+      },
+      {
+        type: 'function_call_output',
+        call_id: 'call-2',
+        output: JSON.stringify({ projectId: '456' }),
+      },
+    ]);
+  });
+
+  it('normalizes and persists tool execution failures', async () => {
+    mockResponsesCreate.mockResolvedValueOnce(
+      createFunctionCallResponse([
+        {
+          id: 'tool-error-call',
+          name: 'get_tasks',
+          args: { projectId: '789' },
+        },
+      ]),
+    );
+    mockAiToolExecutor.execute.mockRejectedValueOnce(
+      new NotFoundException('Project not found'),
+    );
+
+    await expect(
+      service.generateResponse(
+        'user-123',
+        { message: 'List project tasks' },
+        testIdempotencyKey,
+      ),
+    ).rejects.toMatchObject({
+      status: 500,
+      message: 'An error occurred while generating the AI response.',
+    });
+
+    expect(mockAiGenerationRequestService.failRequest).toHaveBeenCalledWith(
+      mockTrx,
+      'generation-request-123',
+      'unexpected_error',
+    );
+    expect(mockResponsesCreate).toHaveBeenCalledTimes(1);
+    expect(defaultAssistantMessageInsertQuery.insert).not.toHaveBeenCalled();
+  });
+
+  it('fails malformed function calls instead of treating them as a final response', async () => {
+    mockResponsesCreate.mockResolvedValueOnce(
+      createFunctionCallResponse([{ name: 'get_tasks' }]),
+    );
+
+    await expect(
+      service.generateResponse(
+        'user-123',
+        { message: 'List my project tasks' },
+        testIdempotencyKey,
+      ),
+    ).rejects.toBeInstanceOf(InternalServerErrorException);
+
+    expect(mockAiToolExecutor.execute).not.toHaveBeenCalled();
+    expect(mockAiGenerationRequestService.failRequest).toHaveBeenCalledWith(
+      mockTrx,
+      'generation-request-123',
+      'unexpected_error',
+    );
+    expect(defaultAssistantMessageInsertQuery.insert).not.toHaveBeenCalled();
+  });
+
+  it('fails function calls whose JSON arguments cannot be parsed', async () => {
+    mockResponsesCreate.mockResolvedValueOnce(
+      createFunctionCallResponse([
+        {
+          id: 'invalid-json-call',
+          name: 'get_tasks',
+          arguments: '{not-json',
+        },
+      ]),
+    );
+
+    await expect(
+      service.generateResponse(
+        'user-123',
+        { message: 'List my project tasks' },
+        testIdempotencyKey,
+      ),
+    ).rejects.toMatchObject({
+      status: 500,
+      message: 'OpenAI returned invalid JSON function arguments.',
+    });
+
+    expect(mockAiToolExecutor.execute).not.toHaveBeenCalled();
+    expect(mockAiGenerationRequestService.failRequest).toHaveBeenCalledWith(
+      mockTrx,
+      'generation-request-123',
+      'unexpected_error',
+    );
+  });
+
+  it('persists unknown tool failures without exposing executor errors', async () => {
+    mockResponsesCreate.mockResolvedValueOnce(
+      createFunctionCallResponse([
+        {
+          id: 'unknown-tool-call',
+          name: 'unknown_tool',
+          args: {},
+        },
+      ]),
+    );
+    mockAiToolExecutor.execute.mockRejectedValueOnce(
+      new Error('Unsupported tool details'),
+    );
+
+    await expect(
+      service.generateResponse(
+        'user-123',
+        { message: 'Run an unsupported tool' },
+        testIdempotencyKey,
+      ),
+    ).rejects.toMatchObject({
+      status: 500,
+      message: 'An error occurred while generating the AI response.',
+    });
+
+    expect(mockAiGenerationRequestService.failRequest).toHaveBeenCalledWith(
+      mockTrx,
+      'generation-request-123',
+      'unexpected_error',
+    );
+    expect(mockResponsesCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('limits OpenAI to three function-calling rounds', async () => {
+    const responseWithFunctionCall = createFunctionCallResponse([
+      {
+        id: 'limit-test-call',
+        name: 'get_tasks',
+        args: { projectId: '789' },
+      },
+    ]);
+    mockResponsesCreate.mockResolvedValue(responseWithFunctionCall);
+    mockAiToolExecutor.execute.mockResolvedValue([]);
+
+    await expect(
+      service.generateResponse(
+        'user-123',
+        { message: 'Keep checking tasks' },
+        testIdempotencyKey,
+      ),
+    ).rejects.toBeInstanceOf(InternalServerErrorException);
+
+    expect(mockResponsesCreate).toHaveBeenCalledTimes(4);
+    expect(mockAiToolExecutor.execute).toHaveBeenCalledTimes(3);
+    expect(mockAiGenerationRequestService.failRequest).toHaveBeenCalledWith(
+      mockTrx,
+      'generation-request-123',
+      'unexpected_error',
+    );
+    expect(defaultAssistantMessageInsertQuery.insert).not.toHaveBeenCalled();
+  });
+
+  it('does not call OpenAI when the provider transition loses and the request is pending', async () => {
+    const message = 'Hello OpenAI';
     const request = createExistingRequest({
       conversation_id: 'conversation-123',
       request_hash: createAiRequestFingerprint({ message }),
@@ -263,11 +841,16 @@ describe('AiService', () => {
       id: 'conversation-123',
       project_id: null,
     });
+    const replayConversationQuery = createQueryBuilder({
+      id: 'conversation-123',
+      project_id: null,
+    });
     jest
       .spyOn(AiConversation, 'query')
       .mockReset()
       .mockReturnValueOnce(conversationInsertQuery as never)
-      .mockReturnValueOnce(conversationLookupQuery as never);
+      .mockReturnValueOnce(conversationLookupQuery as never)
+      .mockReturnValueOnce(replayConversationQuery as never);
     mockAiGenerationRequestService.findByIdempotencyKey
       .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce(request);
@@ -285,17 +868,17 @@ describe('AiService', () => {
     expect(mockKnex.transaction).toHaveBeenCalledTimes(2);
     expect(
       mockAiGenerationRequestService.transitionToProviderStarted,
-    ).toHaveBeenCalledWith(mockTrx, 'generation-request-123');
+    ).toHaveBeenCalledWith(mockTrx, 'generation-request-123', undefined);
     expect(
       mockAiGenerationRequestService.findByIdempotencyKey,
     ).toHaveBeenNthCalledWith(2, 'user-123', testIdempotencyKey);
     expect(
       mockAiGenerationRequestService.evaluateExistingRequest,
     ).toHaveBeenCalledWith(request, createAiRequestFingerprint({ message }));
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
-  it('does not call Gemini when the provider transition transaction fails', async () => {
+  it('does not call OpenAI when the provider transition transaction fails', async () => {
     const transitionError = new Error('Transition commit failed');
     mockKnex.transaction
       .mockImplementationOnce(transactionRunner)
@@ -307,26 +890,29 @@ describe('AiService', () => {
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
-    ).rejects.toBe(transitionError);
+    ).rejects.toMatchObject({
+      status: 500,
+      message: 'An error occurred while generating the AI response.',
+    });
 
     expect(mockKnex.transaction).toHaveBeenCalledTimes(2);
     expect(
       mockAiGenerationRequestService.transitionToProviderStarted,
-    ).toHaveBeenCalledWith(mockTrx, 'generation-request-123');
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    ).toHaveBeenCalledWith(mockTrx, 'generation-request-123', undefined);
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
     expect(
       mockAiGenerationRequestService.completeRequest,
     ).not.toHaveBeenCalled();
     expect(mockAiGenerationRequestService.failRequest).not.toHaveBeenCalled();
   });
 
-  it('replays a completed request without calling Gemini', async () => {
+  it('replays a completed request without calling OpenAI', async () => {
     const dto = {
       conversation_id: 'conversation-replay',
-      message: 'Hello Gemini',
+      message: 'Hello OpenAI',
     };
     const request = createExistingRequest();
     const conversationLookupQuery = createQueryBuilder({
@@ -367,7 +953,7 @@ describe('AiService', () => {
       mockAiGenerationRequestService.evaluateExistingRequest,
     ).toHaveBeenCalledWith(request, createAiRequestFingerprint(dto));
     expect(mockKnex.transaction).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
   it('conflicts when an idempotency key is reused with a different payload', async () => {
@@ -413,10 +999,10 @@ describe('AiService', () => {
       mockAiGenerationRequestService.evaluateExistingRequest,
     ).toHaveBeenCalledWith(request, createAiRequestFingerprint(dto));
     expect(mockKnex.transaction).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
-  it('returns a conflict for a pending request without calling Gemini', async () => {
+  it('returns a conflict for a pending request without calling OpenAI', async () => {
     const request = createExistingRequest({ status: 'pending' });
     jest
       .spyOn(AiConversation, 'query')
@@ -434,19 +1020,34 @@ describe('AiService', () => {
       status: 'pending',
     });
 
-    await expect(
-      service.generateResponse(
-        'user-123',
-        {
-          conversation_id: 'conversation-replay',
-          message: 'Hello Gemini',
-        },
-        testIdempotencyKey,
-      ),
-    ).rejects.toBeInstanceOf(ConflictException);
+    const pendingResponse = service.generateResponse(
+      'user-123',
+      {
+        conversation_id: 'conversation-replay',
+        message: 'Hello OpenAI',
+      },
+      testIdempotencyKey,
+    );
+    const failure = await pendingResponse.then(
+      () => {
+        throw new Error('Expected the pending request to conflict.');
+      },
+      (error: unknown) => error,
+    );
 
+    expect(failure).toBeInstanceOf(ConflictException);
+    if (!(failure instanceof HttpException)) {
+      throw new Error(
+        'Expected the pending request to return an HTTP exception.',
+      );
+    }
+    expect(failure.getResponse()).toMatchObject({
+      message: 'A request with this idempotency key is still pending',
+      accepted: true,
+      conversation_id: 'conversation-replay',
+    });
     expect(mockKnex.transaction).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
   it('maps a stored failed request code to its HTTP exception', async () => {
@@ -476,7 +1077,7 @@ describe('AiService', () => {
         'user-123',
         {
           conversation_id: 'conversation-replay',
-          message: 'Hello Gemini',
+          message: 'Hello OpenAI',
         },
         testIdempotencyKey,
       ),
@@ -486,7 +1087,47 @@ describe('AiService', () => {
     });
 
     expect(mockKnex.transaction).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
+  });
+
+  it('replays unexpected errors as the same generic HTTP 500 without OpenAI', async () => {
+    const request = createExistingRequest({
+      status: 'failed',
+      error_code: 'unexpected_error',
+    });
+    jest
+      .spyOn(AiConversation, 'query')
+      .mockReset()
+      .mockReturnValueOnce(
+        createQueryBuilder({
+          id: 'conversation-replay',
+          project_id: null,
+        }) as never,
+      );
+    mockAiGenerationRequestService.findByIdempotencyKey.mockResolvedValue(
+      request,
+    );
+    mockAiGenerationRequestService.evaluateExistingRequest.mockResolvedValue({
+      status: 'failed',
+      error_code: 'unexpected_error',
+    });
+
+    await expect(
+      service.generateResponse(
+        'user-123',
+        {
+          conversation_id: 'conversation-replay',
+          message: 'Hello OpenAI',
+        },
+        testIdempotencyKey,
+      ),
+    ).rejects.toMatchObject({
+      status: 500,
+      message: 'An error occurred while generating the AI response.',
+    });
+
+    expect(mockKnex.transaction).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
   it('creates a conversation and persists the incoming user message', async () => {
@@ -498,6 +1139,7 @@ describe('AiService', () => {
     const conversationUpdateQuery = createQueryBuilder(1);
     const userMessageInsertQuery = createQueryBuilder({
       id: 'user-message-456',
+      created_at: new Date('2026-01-03T00:00:00.000Z'),
     });
     const historyQuery = createQueryBuilder([
       { role: 'user', content: message },
@@ -519,19 +1161,19 @@ describe('AiService', () => {
       .mockReturnValueOnce(historyQuery as never)
       .mockReturnValueOnce(assistantMessageInsertQuery as never);
 
-    mockGenerateContent.mockImplementationOnce(async () => {
+    mockResponsesCreate.mockImplementationOnce(async () => {
       expect(transactionCompleted).toBe(true);
       expect(transactionInProgress).toBe(false);
       expect(transactionCommitCount).toBe(2);
       expect(mockKnex.transaction).toHaveBeenCalledTimes(2);
-      return { text: 'Gemini response' };
+      return createTextResponse('OpenAI response');
     });
 
     await expect(
       service.generateResponse('user-123', { message }, testIdempotencyKey),
     ).resolves.toEqual({
       conversation_id: 'conversation-456',
-      response: 'Gemini response',
+      response: 'OpenAI response',
     });
 
     expect(conversationQuerySpy).toHaveBeenNthCalledWith(1, mockTrx);
@@ -555,7 +1197,7 @@ describe('AiService', () => {
     expect(assistantMessageInsertQuery.insert).toHaveBeenCalledWith({
       conversation_id: 'conversation-456',
       role: 'assistant',
-      content: 'Gemini response',
+      content: 'OpenAI response',
       created_at: expect.any(Date),
     });
     expect(conversationUpdateQuery.where).toHaveBeenCalledWith({
@@ -565,14 +1207,9 @@ describe('AiService', () => {
     expect(conversationUpdateQuery.patch).toHaveBeenCalledWith({
       updated_at: expect.any(Date),
     });
-    expect(mockGenerateContent).toHaveBeenCalledWith({
-      model: 'gemini-3.8-flash',
-      contents: [{ role: 'user', parts: [{ text: message }] }],
-      config: {
-        systemInstruction: generalSystemInstruction,
-        maxOutputTokens: 300,
-      },
-    });
+    expect(mockResponsesCreate).toHaveBeenCalledWith(
+      createRequest([{ role: 'user', content: message }]),
+    );
     expect(mockAiContextService.getProjectContext).not.toHaveBeenCalled();
     expect(mockAiGenerationRequestService.claimRequest).toHaveBeenCalledWith(
       mockTrx,
@@ -603,12 +1240,21 @@ describe('AiService', () => {
       'conversation_id',
       'conversation-456',
     );
+    expect(historyQuery.whereRaw).toHaveBeenCalledWith(
+      '(created_at < ? OR (created_at = ? AND id <= ?))',
+      [
+        new Date('2026-01-03T00:00:00.000Z'),
+        new Date('2026-01-03T00:00:00.000Z'),
+        'user-message-456',
+      ],
+    );
     expect(historyQuery.orderBy).toHaveBeenNthCalledWith(
       1,
       'created_at',
-      'asc',
+      'desc',
     );
-    expect(historyQuery.orderBy).toHaveBeenNthCalledWith(2, 'id', 'asc');
+    expect(historyQuery.orderBy).toHaveBeenNthCalledWith(2, 'id', 'desc');
+    expect(historyQuery.limit).toHaveBeenCalledWith(20);
     expect(transactionCompleted).toBe(true);
   });
 
@@ -676,7 +1322,7 @@ describe('AiService', () => {
       winningRequest,
       createAiRequestFingerprint({ message }),
     );
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
   it('propagates unexpected transaction errors without evaluating a winner', async () => {
@@ -688,7 +1334,10 @@ describe('AiService', () => {
     jest
       .spyOn(AiConversation, 'query')
       .mockReset()
-      .mockReturnValueOnce(conversationLookupQuery as never);
+      .mockReturnValueOnce(conversationLookupQuery as never)
+      .mockReturnValueOnce(
+        createQueryBuilder({ id: 'conversation-123' }) as never,
+      );
     const userMessageInsertQuery = createQueryBuilder(undefined);
     userMessageInsertQuery.insert.mockRejectedValue(transactionError);
     jest
@@ -715,7 +1364,7 @@ describe('AiService', () => {
     expect(
       mockAiGenerationRequestService.evaluateExistingRequest,
     ).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
   it('continues an existing conversation with its ordered history', async () => {
@@ -727,11 +1376,12 @@ describe('AiService', () => {
     const conversationUpdateQuery = createQueryBuilder(1);
     const userMessageInsertQuery = createQueryBuilder({
       id: 'user-message-continued',
+      created_at: new Date('2026-01-03T00:00:00.000Z'),
     });
     const historyQuery = createQueryBuilder([
-      { role: 'user', content: 'Previous question' },
-      { role: 'assistant', content: 'Previous answer' },
       { role: 'user', content: message },
+      { role: 'assistant', content: 'Previous answer' },
+      { role: 'user', content: 'Previous question' },
     ]);
     const assistantMessageInsertQuery = createQueryBuilder({
       id: 'assistant-message-continued',
@@ -750,7 +1400,9 @@ describe('AiService', () => {
       .mockReturnValueOnce(historyQuery as never)
       .mockReturnValueOnce(assistantMessageInsertQuery as never);
 
-    mockGenerateContent.mockResolvedValue({ text: 'Continued response' });
+    mockResponsesCreate.mockResolvedValue(
+      createTextResponse('Continued response'),
+    );
 
     await expect(
       service.generateResponse(
@@ -793,21 +1445,17 @@ describe('AiService', () => {
     expect(historyQuery.orderBy).toHaveBeenNthCalledWith(
       1,
       'created_at',
-      'asc',
+      'desc',
     );
-    expect(historyQuery.orderBy).toHaveBeenNthCalledWith(2, 'id', 'asc');
-    expect(mockGenerateContent).toHaveBeenCalledWith({
-      model: 'gemini-3.8-flash',
-      contents: [
-        { role: 'user', parts: [{ text: 'Previous question' }] },
-        { role: 'model', parts: [{ text: 'Previous answer' }] },
-        { role: 'user', parts: [{ text: message }] },
-      ],
-      config: {
-        systemInstruction: generalSystemInstruction,
-        maxOutputTokens: 300,
-      },
-    });
+    expect(historyQuery.orderBy).toHaveBeenNthCalledWith(2, 'id', 'desc');
+    expect(historyQuery.limit).toHaveBeenCalledWith(20);
+    expect(mockResponsesCreate).toHaveBeenCalledWith(
+      createRequest([
+        { role: 'user', content: 'Previous question' },
+        { role: 'assistant', content: 'Previous answer' },
+        { role: 'user', content: message },
+      ]),
+    );
     expect(mockAiContextService.getProjectContext).not.toHaveBeenCalled();
     expect(assistantMessageInsertQuery.insert).toHaveBeenCalledWith({
       conversation_id: 'conversation-456',
@@ -822,6 +1470,70 @@ describe('AiService', () => {
     expect(conversationUpdateQuery.patch).toHaveBeenCalledWith({
       updated_at: expect.any(Date),
     });
+  });
+
+  it('limits provider history to the newest messages and retains the current user message', async () => {
+    const message = 'Current request';
+    const currentMessageDate = new Date('2026-01-01T00:00:25.000Z');
+    const conversationLookupQuery = createQueryBuilder({
+      id: 'conversation-456',
+      project_id: null,
+    });
+    const conversationUpdateQuery = createQueryBuilder(1);
+    const userMessageInsertQuery = createQueryBuilder({
+      id: '25',
+      created_at: currentMessageDate,
+    });
+    const newestMessages = Array.from({ length: 20 }, (_, index) => {
+      const sequence = 25 - index;
+      return {
+        id: String(sequence),
+        role:
+          sequence === 25 || sequence % 2 === 1 ? 'user' : 'assistant',
+        content: sequence === 25 ? message : `Message ${sequence}`,
+        created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, sequence)),
+      };
+    });
+    const historyQuery = createQueryBuilder(newestMessages);
+    const assistantMessageInsertQuery = createQueryBuilder({
+      id: 'assistant-message-continued',
+    });
+
+    jest
+      .spyOn(AiConversation, 'query')
+      .mockReset()
+      .mockReturnValueOnce(conversationLookupQuery as never)
+      .mockReturnValue(conversationUpdateQuery as never);
+    jest
+      .spyOn(AiMessage, 'query')
+      .mockReset()
+      .mockReturnValueOnce(userMessageInsertQuery as never)
+      .mockReturnValueOnce(historyQuery as never)
+      .mockReturnValueOnce(assistantMessageInsertQuery as never);
+    mockResponsesCreate.mockResolvedValue(
+      createTextResponse('Continued response'),
+    );
+
+    await service.generateResponse(
+      'user-123',
+      { conversation_id: 'conversation-456', message },
+      testIdempotencyKey,
+    );
+
+    expect(historyQuery.limit).toHaveBeenCalledWith(20);
+    const providerInput = mockResponsesCreate.mock.calls[0][0]
+      .input as Array<{ role: string; content: string }>;
+    expect(providerInput).toHaveLength(19);
+    expect(providerInput[0].content).toBe('Message 7');
+    expect(providerInput.at(-1)).toEqual({ role: 'user', content: message });
+    expect(providerInput.map((item) => item.content)).toEqual(
+      Array.from({ length: 19 }, (_, index) =>
+        index === 18 ? message : `Message ${index + 7}`,
+      ),
+    );
+    expect(providerInput.some((item) => item.content === 'Message 6')).toBe(
+      false,
+    );
   });
 
   it('creates a project-bound conversation with runtime-only project context', async () => {
@@ -862,7 +1574,9 @@ describe('AiService', () => {
       .mockReturnValueOnce(assistantMessageInsertQuery as never);
 
     mockAiContextService.getProjectContext.mockResolvedValue(projectContext);
-    mockGenerateContent.mockResolvedValue({ text: 'Project summary' });
+    mockResponsesCreate.mockResolvedValue(
+      createTextResponse('Project summary'),
+    );
 
     await expect(
       service.generateResponse(
@@ -900,19 +1614,12 @@ describe('AiService', () => {
       created_at: expect.any(Date),
     });
     expect(messageQuerySpy).toHaveBeenCalledTimes(3);
-    expect(mockGenerateContent).toHaveBeenCalledWith({
-      model: 'gemini-3.8-flash',
-      contents: [
-        {
-          role: 'user',
-          parts: [{ text: 'Summarize this project' }],
-        },
-      ],
-      config: {
-        systemInstruction: `${generalSystemInstruction}\n\nProject context: ${JSON.stringify(projectContext)}`,
-        maxOutputTokens: 300,
-      },
-    });
+    expect(mockResponsesCreate).toHaveBeenCalledWith(
+      createRequest(
+        [{ role: 'user', content: 'Summarize this project' }],
+        `${generalSystemInstruction}\n\nProject context: ${JSON.stringify(projectContext)}`,
+      ),
+    );
     expect(assistantMessageInsertQuery.insert).toHaveBeenCalledWith({
       conversation_id: 'conversation-project',
       role: 'assistant',
@@ -953,7 +1660,7 @@ describe('AiService', () => {
     expect(conversationQuerySpy).toHaveBeenCalledTimes(1);
     expect(mockAiContextService.getProjectContext).not.toHaveBeenCalled();
     expect(messageQuerySpy).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
   it('rejects continuing a project conversation without project_id', async () => {
@@ -980,7 +1687,7 @@ describe('AiService', () => {
 
     expect(mockAiContextService.getProjectContext).not.toHaveBeenCalled();
     expect(messageQuerySpy).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
   it('rejects changing the project bound to an existing conversation', async () => {
@@ -1008,7 +1715,7 @@ describe('AiService', () => {
 
     expect(mockAiContextService.getProjectContext).not.toHaveBeenCalled();
     expect(messageQuerySpy).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
   it('retrieves fresh context for every matching project-bound request', async () => {
@@ -1029,8 +1736,16 @@ describe('AiService', () => {
       id: 'conversation-project',
       project_id: projectId,
     });
+    const firstLockQuery = createQueryBuilder({
+      id: 'conversation-project',
+      project_id: projectId,
+    });
     const firstUpdateQuery = createQueryBuilder(1);
     const secondLookupQuery = createQueryBuilder({
+      id: 'conversation-project',
+      project_id: projectId,
+    });
+    const secondLockQuery = createQueryBuilder({
       id: 'conversation-project',
       project_id: projectId,
     });
@@ -1039,8 +1754,14 @@ describe('AiService', () => {
       .spyOn(AiConversation, 'query')
       .mockReset()
       .mockReturnValueOnce(firstLookupQuery as never)
+      .mockReturnValueOnce(firstLockQuery as never)
+      .mockReturnValueOnce(firstLockQuery as never)
+      .mockReturnValueOnce(firstLockQuery as never)
       .mockReturnValueOnce(firstUpdateQuery as never)
       .mockReturnValueOnce(secondLookupQuery as never)
+      .mockReturnValueOnce(secondLockQuery as never)
+      .mockReturnValueOnce(secondLockQuery as never)
+      .mockReturnValueOnce(secondLockQuery as never)
       .mockReturnValueOnce(secondUpdateQuery as never);
 
     const firstUserInsertQuery = createQueryBuilder({
@@ -1074,9 +1795,9 @@ describe('AiService', () => {
     mockAiContextService.getProjectContext
       .mockResolvedValueOnce(firstContext)
       .mockResolvedValueOnce(secondContext);
-    mockGenerateContent
-      .mockResolvedValueOnce({ text: 'First response' })
-      .mockResolvedValueOnce({ text: 'Second response' });
+    mockResponsesCreate
+      .mockResolvedValueOnce(createTextResponse('First response'))
+      .mockResolvedValueOnce(createTextResponse('Second response'));
 
     await service.generateResponse(
       'user-123',
@@ -1107,24 +1828,22 @@ describe('AiService', () => {
       'user-123',
       projectId,
     );
-    expect(conversationQuerySpy).toHaveBeenCalledTimes(4);
+    expect(conversationQuerySpy).toHaveBeenCalledTimes(10);
     expect(messageQuerySpy).toHaveBeenCalledTimes(6);
-    expect(mockGenerateContent).toHaveBeenNthCalledWith(1, {
-      model: 'gemini-3.8-flash',
-      contents: [{ role: 'user', parts: [{ text: 'First request' }] }],
-      config: {
-        systemInstruction: `${generalSystemInstruction}\n\nProject context: ${JSON.stringify(firstContext)}`,
-        maxOutputTokens: 300,
-      },
-    });
-    expect(mockGenerateContent).toHaveBeenNthCalledWith(2, {
-      model: 'gemini-3.8-flash',
-      contents: [{ role: 'user', parts: [{ text: 'Second request' }] }],
-      config: {
-        systemInstruction: `${generalSystemInstruction}\n\nProject context: ${JSON.stringify(secondContext)}`,
-        maxOutputTokens: 300,
-      },
-    });
+    expect(mockResponsesCreate).toHaveBeenNthCalledWith(
+      1,
+      createRequest(
+        [{ role: 'user', content: 'First request' }],
+        `${generalSystemInstruction}\n\nProject context: ${JSON.stringify(firstContext)}`,
+      ),
+    );
+    expect(mockResponsesCreate).toHaveBeenNthCalledWith(
+      2,
+      createRequest(
+        [{ role: 'user', content: 'Second request' }],
+        `${generalSystemInstruction}\n\nProject context: ${JSON.stringify(secondContext)}`,
+      ),
+    );
   });
 
   it('does not create or persist a message when project authorization fails', async () => {
@@ -1153,7 +1872,7 @@ describe('AiService', () => {
     );
     expect(conversationQuerySpy).not.toHaveBeenCalled();
     expect(messageQuerySpy).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1203,19 +1922,19 @@ describe('AiService', () => {
     );
     expect(conversationLookupQuery.insert).not.toHaveBeenCalled();
     expect(messageQuerySpy).not.toHaveBeenCalled();
-    expect(mockGenerateContent).not.toHaveBeenCalled();
+    expect(mockResponsesCreate).not.toHaveBeenCalled();
   });
 
-  it('should throw when Gemini returns empty text', async () => {
-    mockGenerateContent.mockResolvedValue({ text: '' });
+  it('should throw when OpenAI returns empty text', async () => {
+    mockResponsesCreate.mockResolvedValue(createTextResponse(''));
 
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
-    ).rejects.toThrow('Gemini returned an empty response');
+    ).rejects.toThrow('OpenAI returned an empty response');
 
     expect(defaultAssistantMessageInsertQuery.insert).not.toHaveBeenCalled();
     expect(defaultConversationUpdateQuery.patch).not.toHaveBeenCalled();
@@ -1227,16 +1946,16 @@ describe('AiService', () => {
     expect(mockKnex.transaction).toHaveBeenCalledTimes(3);
   });
 
-  it('should throw when Gemini returns no response', async () => {
-    mockGenerateContent.mockResolvedValue(undefined);
+  it('should throw when OpenAI returns no response', async () => {
+    mockResponsesCreate.mockResolvedValue(undefined);
 
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
-    ).rejects.toThrow('Gemini returned an empty response');
+    ).rejects.toThrow('OpenAI returned an empty response');
 
     expect(defaultAssistantMessageInsertQuery.insert).not.toHaveBeenCalled();
     expect(defaultConversationUpdateQuery.patch).not.toHaveBeenCalled();
@@ -1248,62 +1967,154 @@ describe('AiService', () => {
     expect(mockKnex.transaction).toHaveBeenCalledTimes(3);
   });
 
-  it('maps Gemini 503 errors to service unavailable', async () => {
-    mockGenerateContent.mockRejectedValue(
-      new ApiError({ message: 'Provider internal details', status: 503 }),
+  it('maps OpenAI 503 errors to service unavailable', async () => {
+    mockResponsesCreate.mockRejectedValue(
+      new APIError(503, undefined, 'Provider internal details', undefined),
     );
 
-    await expect(
-      service.generateResponse(
-        'user-123',
-        { message: 'Hello Gemini' },
-        testIdempotencyKey,
-      ),
-    ).rejects.toMatchObject({
+    const providerRequest = service.generateResponse(
+      'user-123',
+      { message: 'Hello OpenAI' },
+      testIdempotencyKey,
+    );
+    const failure = await providerRequest.then(
+      () => {
+        throw new Error('Expected the provider request to fail.');
+      },
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBeInstanceOf(HttpException);
+    expect(failure).toMatchObject({
       status: 503,
       message: 'AI service is temporarily unavailable. Please try again later.',
     });
+    if (!(failure instanceof HttpException)) {
+      throw new Error(
+        'Expected the provider error to remain an HTTP exception.',
+      );
+    }
+    expect(failure.getResponse()).toMatchObject({
+      accepted: true,
+      conversation_id: 'conversation-123',
+      retryable: true,
+    });
+    expect(JSON.stringify(failure.getResponse())).not.toContain(
+      'Provider internal details',
+    );
 
     expect(defaultAssistantMessageInsertQuery.insert).not.toHaveBeenCalled();
     expect(defaultConversationUpdateQuery.patch).not.toHaveBeenCalled();
     expect(mockAiGenerationRequestService.failRequest).toHaveBeenCalledWith(
       mockTrx,
       'generation-request-123',
-      'gemini_unavailable',
+      'provider_unavailable',
     );
   });
 
-  it('maps Gemini 429 errors to too many requests', async () => {
-    mockGenerateContent.mockRejectedValue(
-      new ApiError({ message: 'Provider internal details', status: 429 }),
+  it('maps OpenAI 429 errors to too many requests', async () => {
+    const requestId = 'req_123456789';
+    const apiKey = 'sk-test-redaction-placeholder';
+    const loggerError = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined);
+    mockResponsesCreate.mockRejectedValue(
+      new APIError(
+        429,
+        {
+          code: 'rate_limit_exceeded',
+          type: 'rate_limit_error',
+          message: `Rate limit exceeded; Authorization: Bearer ${apiKey}; OPENAI_API_KEY=${apiKey}`,
+        },
+        undefined,
+        new Headers({ 'x-request-id': requestId }),
+      ),
     );
 
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
     ).rejects.toMatchObject({
       status: 429,
       message: 'AI service rate limit exceeded. Please try again later.',
+      response: {
+        message: 'AI service rate limit exceeded. Please try again later.',
+        retryable: true,
+      },
     });
     expect(mockAiGenerationRequestService.failRequest).toHaveBeenCalledWith(
       mockTrx,
       'generation-request-123',
       'rate_limited',
     );
+    const loggedDiagnostics = loggerError.mock.calls
+      .map(([message]) => String(message))
+      .join('\n');
+    expect(loggedDiagnostics).toContain('"status":429');
+    expect(loggedDiagnostics).toContain('"code":"rate_limit_exceeded"');
+    expect(loggedDiagnostics).toContain('"type":"rate_limit_error"');
+    expect(loggedDiagnostics).toContain(`"request_id":"${requestId}"`);
+    expect(loggedDiagnostics).toContain('Rate limit exceeded');
+    expect(loggedDiagnostics).not.toContain(apiKey);
+    expect(loggedDiagnostics).not.toContain('Authorization: Bearer');
+    expect(loggedDiagnostics).toContain('Authorization=[REDACTED]');
   });
 
-  it('maps other Gemini API errors to a generic internal server error', async () => {
-    mockGenerateContent.mockRejectedValue(
-      new ApiError({ message: 'Provider internal details', status: 400 }),
+  it('marks exhausted OpenAI quota as non-retryable', async () => {
+    mockResponsesCreate.mockRejectedValue(
+      new APIError(
+        429,
+        {
+          code: 'insufficient_quota',
+          message: 'Quota is exhausted',
+        },
+        undefined,
+        undefined,
+      ),
+    );
+
+    const failure = await service
+      .generateResponse(
+        'user-123',
+        { message: 'Hello OpenAI' },
+        testIdempotencyKey,
+      )
+      .then(
+        () => {
+          throw new Error('Expected the quota failure to be returned.');
+        },
+        (error: unknown) => error,
+      );
+
+    expect(failure).toMatchObject({
+      status: 429,
+      message:
+        'AI usage quota has been reached. Please check the AI service account.',
+      response: {
+        message:
+          'AI usage quota has been reached. Please check the AI service account.',
+        retryable: false,
+      },
+    });
+    expect(mockAiGenerationRequestService.failRequest).toHaveBeenCalledWith(
+      mockTrx,
+      'generation-request-123',
+      'quota_exhausted',
+    );
+  });
+
+  it('maps other OpenAI API errors to a generic internal server error', async () => {
+    mockResponsesCreate.mockRejectedValue(
+      new APIError(400, undefined, 'Provider internal details', undefined),
     );
 
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
     ).rejects.toMatchObject({
@@ -1317,15 +2128,15 @@ describe('AiService', () => {
     );
   });
 
-  it('persists unexpected Gemini failures with a safe error code', async () => {
-    mockGenerateContent.mockRejectedValue(
+  it('persists unexpected OpenAI failures with a safe error code', async () => {
+    mockResponsesCreate.mockRejectedValue(
       new Error('Unexpected provider details'),
     );
 
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
     ).rejects.toMatchObject({
@@ -1341,10 +2152,10 @@ describe('AiService', () => {
     expect(mockKnex.transaction).toHaveBeenCalledTimes(3);
   });
 
-  it('does not replace the Gemini exception if failure persistence fails', async () => {
+  it('does not replace the OpenAI exception if failure persistence fails', async () => {
     const persistenceError = new Error('Database persistence failed');
-    mockGenerateContent.mockRejectedValue(
-      new ApiError({ message: 'Provider internal details', status: 503 }),
+    mockResponsesCreate.mockRejectedValue(
+      new APIError(503, undefined, 'Provider internal details', undefined),
     );
     mockAiGenerationRequestService.failRequest.mockRejectedValueOnce(
       persistenceError,
@@ -1353,7 +2164,7 @@ describe('AiService', () => {
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
     ).rejects.toMatchObject({
@@ -1364,22 +2175,22 @@ describe('AiService', () => {
     expect(mockAiGenerationRequestService.failRequest).toHaveBeenCalledWith(
       mockTrx,
       'generation-request-123',
-      'gemini_unavailable',
+      'provider_unavailable',
     );
     expect(transactionRollbackCount).toBe(1);
     expect(mockKnex.transaction).toHaveBeenCalledTimes(3);
   });
 
   it('requires exactly one pending request to persist a failure', async () => {
-    mockGenerateContent.mockRejectedValue(
-      new ApiError({ message: 'Provider internal details', status: 429 }),
+    mockResponsesCreate.mockRejectedValue(
+      new APIError(429, undefined, 'Provider internal details', undefined),
     );
     mockAiGenerationRequestService.failRequest.mockResolvedValueOnce(0);
 
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
     ).rejects.toMatchObject({
@@ -1402,7 +2213,7 @@ describe('AiService', () => {
       id: 'user-message-123',
     });
     const historyQuery = createQueryBuilder([
-      { role: 'user', content: 'Hello Gemini' },
+      { role: 'user', content: 'Hello OpenAI' },
     ]);
     const assistantMessageInsertQuery = createQueryBuilder({
       id: 'assistant-message-123',
@@ -1414,15 +2225,20 @@ describe('AiService', () => {
       .mockReturnValueOnce(userMessageInsertQuery as never)
       .mockReturnValueOnce(historyQuery as never)
       .mockReturnValueOnce(assistantMessageInsertQuery as never);
-    mockGenerateContent.mockResolvedValue({ text: 'Gemini response' });
+    mockResponsesCreate.mockResolvedValue(
+      createTextResponse('OpenAI response'),
+    );
 
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
-    ).rejects.toBe(completionError);
+    ).rejects.toMatchObject({
+      status: 500,
+      message: 'An error occurred while generating the AI response.',
+    });
 
     expect(transactionRollbackCount).toBe(1);
     expect(
@@ -1433,13 +2249,15 @@ describe('AiService', () => {
   });
 
   it('rolls back completion when the request update affects no rows', async () => {
-    mockGenerateContent.mockResolvedValue({ text: 'Gemini response' });
+    mockResponsesCreate.mockResolvedValue(
+      createTextResponse('OpenAI response'),
+    );
     mockAiGenerationRequestService.completeRequest.mockResolvedValueOnce(0);
 
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
     ).rejects.toBeInstanceOf(InternalServerErrorException);
@@ -1454,14 +2272,14 @@ describe('AiService', () => {
   });
 
   it('maps unexpected errors to a generic internal server error', async () => {
-    mockGenerateContent.mockRejectedValue(
+    mockResponsesCreate.mockRejectedValue(
       new Error('Unexpected internal details'),
     );
 
     await expect(
       service.generateResponse(
         'user-123',
-        { message: 'Hello Gemini' },
+        { message: 'Hello OpenAI' },
         testIdempotencyKey,
       ),
     ).rejects.toMatchObject({

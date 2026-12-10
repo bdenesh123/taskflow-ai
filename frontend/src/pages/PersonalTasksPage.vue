@@ -1,60 +1,68 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from "vue";
-import {
-  getPersonalTasks,
-  type PersonalTask,
-  createPersonalTask,
-  type CreatePersonalTaskDto,
-  updatePersonalTask,
-  deletePersonalTask,
-  deleteCompletedPersonalTasks,
-} from "../../api/personalTasks";
+import { getPersonalTasks, type PersonalTask } from "../../api/personalTasks";
 import { formatDate } from "../utils/date";
 import DatePicker from "../components/projects/DatePicker.vue";
+import PersonalTaskCompletionToggle from "../components/PersonalTaskCompletionToggle.vue";
+import { usePersonalTaskCompletion } from "../composables/usePersonalTaskCompletion";
+import { usePersonalTaskDeletions } from "../composables/usePersonalTaskDeletions";
+import { usePersonalTaskForm } from "../composables/usePersonalTaskForm";
+import { useOverlayFocus } from "../composables/useOverlayFocus";
 
 const tasks = ref<PersonalTask[]>([]);
+const isBulkDeletionLocked = ref(false);
+const {
+  pendingTaskIds: completionPendingTaskIds,
+  errors: completionErrors,
+  handleToggleComplete,
+} = usePersonalTaskCompletion(tasks, isBulkDeletionLocked);
+const {
+  pendingDeleteTaskIds,
+  deleteTaskErrors,
+  unresolvedDeleteTaskIds,
+  refreshingDeleteTaskIds,
+  isClearingCompleted,
+  isBulkDeleteUnresolved,
+  isRefreshingBulkDelete,
+  clearCompletedError,
+  hasPendingCompletedTaskDelete,
+  hasUnresolvedCompletedTaskDelete,
+  applyTaskSnapshot,
+  handleDeleteTask,
+  handleClearCompleted,
+  refreshUnresolvedDelete,
+  refreshUnresolvedBulkDelete,
+} = usePersonalTaskDeletions(
+  tasks,
+  completionPendingTaskIds,
+  isBulkDeletionLocked,
+);
 const isLoading = ref(true);
 const errorMessage = ref("");
-const showCreateModal = ref(false);
-const isCreating = ref(false);
-const createError = ref("");
-const editingTaskId = ref<string | null>(null);
+const personalTaskDialog = ref<HTMLElement | null>(null);
+const taskTitleInput = ref<HTMLInputElement | null>(null);
+const personalTasksHeading = ref<HTMLElement | null>(null);
 const priorityFilter = ref("all");
 const sortBy = ref("due_date");
+const {
+  isOpen: showCreateModal,
+  isSaving: isCreating,
+  error: createError,
+  editingTaskId,
+  taskForm: newTask,
+  dismiss: dismissTaskForm,
+  openCreateForm,
+  openEditForm: openEditModal,
+  submit: handleSubmitTask,
+} = usePersonalTaskForm(tasks);
 
-const newTask = ref<CreatePersonalTaskDto>({
-  title: "",
-  description: "",
-  priority: "medium",
-  due_date: null,
+useOverlayFocus({
+  isOpen: showCreateModal,
+  container: personalTaskDialog,
+  initialFocus: taskTitleInput,
+  fallbackFocus: personalTasksHeading,
+  onEscape: dismissTaskForm,
 });
-
-function openEditModal(task: PersonalTask) {
-  editingTaskId.value = task.id;
-
-  newTask.value = {
-    title: task.title,
-    description: task.description,
-    priority: task.priority,
-    due_date: task.due_date,
-  };
-
-  createError.value = "";
-  showCreateModal.value = true;
-}
-
-function resetTaskForm() {
-  newTask.value = {
-    title: "",
-    description: "",
-    priority: "medium",
-    due_date: null,
-  };
-
-  editingTaskId.value = null;
-  createError.value = "";
-  showCreateModal.value = false;
-}
 
 const filteredTasks = computed(() => {
   let result = tasks.value.filter((task) => !task.is_completed);
@@ -91,132 +99,36 @@ const filteredTasks = computed(() => {
     return 0;
   });
 });
+const hasPendingCompletion = computed(
+  () => completionPendingTaskIds.value.size > 0,
+);
+
+let taskFetchRequestId = 0;
 
 async function fetchTasks() {
+  const requestId = ++taskFetchRequestId;
   isLoading.value = true;
   errorMessage.value = "";
 
   try {
-    tasks.value = await getPersonalTasks();
-  } catch (error) {
-    console.error("Failed to fetch personal tasks:", error);
-    errorMessage.value =
-      "Failed to load your personal tasks. Please try again.";
-  } finally {
-    isLoading.value = false;
-  }
-}
-
-async function handleToggleComplete(task: PersonalTask) {
-  const previousValue = task.is_completed;
-
-  // Optimistically update the UI
-  task.is_completed = !previousValue;
-
-  try {
-    const updatedTask = await updatePersonalTask(task.id, {
-      is_completed: task.is_completed,
-    });
-
-    const index = tasks.value.findIndex((item) => item.id === task.id);
-
-    if (index !== -1) {
-      tasks.value[index] = updatedTask;
+    const loadedTasks = await getPersonalTasks();
+    if (requestId === taskFetchRequestId) {
+      applyTaskSnapshot(loadedTasks);
     }
   } catch (error) {
-    console.error("Failed to update task:", error);
-
-    // Revert the UI if the request fails
-    task.is_completed = previousValue;
-  }
-}
-
-async function handleDeleteTask(taskId: string) {
-  const confirmed = window.confirm(
-    "Are you sure you want to permanently delete this task?",
-  );
-
-  if (!confirmed) return;
-
-  try {
-    await deletePersonalTask(taskId);
-
-    tasks.value = tasks.value.filter((task) => task.id !== taskId);
-  } catch (error) {
-    console.error("Failed to delete personal task:", error);
-    errorMessage.value = "Failed to delete your task. Please try again.";
-  }
-}
-
-async function handleClearCompleted() {
-  const completedCount = tasks.value.filter((task) => task.is_completed).length;
-
-  if (completedCount === 0) return;
-
-  const confirmed = window.confirm(
-    `Are you sure you want to permanently delete all ${completedCount} completed tasks?`,
-  );
-
-  if (!confirmed) return;
-
-  try {
-    await deleteCompletedPersonalTasks();
-
-    tasks.value = tasks.value.filter((task) => !task.is_completed);
-  } catch (error) {
-    console.error("Failed to clear completed tasks:", error);
-    errorMessage.value = "Failed to clear completed tasks. Please try again.";
-  }
-}
-
-async function handleSubmitTask() {
-  if (!newTask.value.title.trim()) {
-    createError.value = "Task title is required.";
-    return;
-  }
-
-  isCreating.value = true;
-  createError.value = "";
-
-  try {
-    const taskData = {
-      ...newTask.value,
-      title: newTask.value.title.trim(),
-      description: newTask.value.description?.trim() || null,
-    };
-
-    if (editingTaskId.value) {
-      const updatedTask = await updatePersonalTask(
-        editingTaskId.value,
-        taskData,
-      );
-
-      const index = tasks.value.findIndex(
-        (task) => task.id === editingTaskId.value,
-      );
-
-      if (index !== -1) {
-        tasks.value[index] = updatedTask;
-      }
-    } else {
-      const createdTask = await createPersonalTask(taskData);
-      tasks.value.unshift(createdTask);
+    if (requestId === taskFetchRequestId) {
+      console.error("Failed to fetch personal tasks:", error);
+      errorMessage.value =
+        "Failed to load your personal tasks. Please try again.";
     }
-
-    resetTaskForm();
-  } catch (error) {
-    console.error("Failed to save personal task:", error);
-    createError.value = editingTaskId.value
-      ? "Failed to update your task. Please try again."
-      : "Failed to create your task. Please try again.";
   } finally {
-    isCreating.value = false;
+    if (requestId === taskFetchRequestId) {
+      isLoading.value = false;
+    }
   }
 }
 
-onMounted(() => {
-  fetchTasks();
-});
+onMounted(fetchTasks);
 </script>
 
 <template>
@@ -224,7 +136,13 @@ onMounted(() => {
     <!-- Page heading -->
     <div class="mb-8 flex items-center justify-between gap-4">
       <div>
-        <h1 class="text-2xl font-semibold tracking-tight">Personal Tasks</h1>
+        <h1
+          ref="personalTasksHeading"
+          tabindex="-1"
+          class="text-2xl font-semibold tracking-tight"
+        >
+          Personal Tasks
+        </h1>
         <p class="mt-1 text-sm text-muted">
           Organise your everyday tasks and stay on top of your priorities.
         </p>
@@ -232,21 +150,27 @@ onMounted(() => {
 
       <button
         type="button"
-        class="cursor-pointer shrink-0 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-80"
-        @click="showCreateModal = true"
+        :disabled="isCreating"
+        class="cursor-pointer shrink-0 rounded-lg bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
+        @click="openCreateForm"
       >
         + Add task
       </button>
     </div>
 
     <!-- Loading state -->
-    <div v-if="isLoading" class="py-16 text-center text-sm text-muted">
+    <div
+      v-if="isLoading"
+      role="status"
+      class="py-16 text-center text-sm text-muted"
+    >
       Loading personal tasks...
     </div>
 
     <!-- Error state -->
     <div
       v-else-if="errorMessage"
+      role="alert"
       class="rounded-xl border border-border p-8 text-center"
     >
       <p class="text-sm text-muted">{{ errorMessage }}</p>
@@ -333,12 +257,14 @@ onMounted(() => {
                 {{ task.priority }} priority
               </span>
 
-              <input
-                type="checkbox"
-                :checked="task.is_completed"
-                class="h-4 w-4 shrink-0 cursor-pointer accent-primary"
-                :aria-label="`Mark ${task.title} as completed`"
-                @change="handleToggleComplete(task)"
+              <PersonalTaskCompletionToggle
+                :task-title="task.title"
+                :is-completed="task.is_completed"
+                :is-pending="
+                  completionPendingTaskIds.has(task.id) || isBulkDeletionLocked
+                "
+                :error="completionErrors.get(task.id) ?? null"
+                @toggle="handleToggleComplete(task)"
               />
             </div>
 
@@ -368,7 +294,8 @@ onMounted(() => {
               <div class="mt-3 flex justify-end gap-2">
                 <button
                   type="button"
-                  class="rounded-lg px-3 py-1.5 text-sm text-muted transition-colors hover:bg-background hover:text-foreground"
+                  :disabled="isCreating"
+                  class="rounded-lg px-3 py-1.5 text-sm text-muted transition-colors hover:bg-background hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
                   @click="openEditModal(task)"
                 >
                   Edit
@@ -376,12 +303,54 @@ onMounted(() => {
 
                 <button
                   type="button"
-                  class="rounded-lg px-3 py-1.5 text-sm text-muted transition-colors hover:bg-background hover:text-red-500"
+                  :disabled="
+                    pendingDeleteTaskIds.has(task.id) ||
+                    unresolvedDeleteTaskIds.has(task.id) ||
+                    completionPendingTaskIds.has(task.id) ||
+                    isBulkDeletionLocked
+                  "
+                  class="rounded-lg px-3 py-1.5 text-sm text-muted transition-colors hover:bg-background hover:text-red-500 disabled:cursor-not-allowed disabled:opacity-50"
                   @click="handleDeleteTask(task.id)"
                 >
-                  Delete
+                  {{
+                    pendingDeleteTaskIds.has(task.id)
+                      ? "Deleting..."
+                      : "Delete"
+                  }}
                 </button>
               </div>
+              <p
+                v-if="deleteTaskErrors[task.id]"
+                role="alert"
+                class="mt-2 text-right text-xs text-red-500"
+              >
+                {{ deleteTaskErrors[task.id] }}
+              </p>
+              <p
+                v-if="refreshingDeleteTaskIds.has(task.id)"
+                role="status"
+                class="mt-2 text-right text-xs text-muted"
+              >
+                Checking deletion status...
+              </p>
+              <button
+                v-if="unresolvedDeleteTaskIds.has(task.id)"
+                type="button"
+                :disabled="
+                  refreshingDeleteTaskIds.has(task.id) ||
+                  pendingDeleteTaskIds.size > 0 ||
+                  hasPendingCompletion ||
+                  isClearingCompleted
+                "
+                class="mt-2 text-right text-xs font-medium underline disabled:cursor-not-allowed disabled:opacity-50"
+                @click="refreshUnresolvedDelete(task.id)"
+              >
+                {{
+                  refreshingDeleteTaskIds.has(task.id)
+                    ? "Refreshing task status..."
+                    : "Refresh task status"
+                }}
+              </button>
             </div>
           </article>
 
@@ -409,12 +378,52 @@ onMounted(() => {
 
           <button
             type="button"
-            class="rounded-lg px-3 py-2 text-sm font-medium text-muted transition-colors hover:bg-background hover:text-red-500"
+            :disabled="
+              isClearingCompleted ||
+              isBulkDeleteUnresolved ||
+              isBulkDeletionLocked ||
+              hasPendingCompletion ||
+              hasPendingCompletedTaskDelete ||
+              hasUnresolvedCompletedTaskDelete
+            "
+            class="rounded-lg px-3 py-2 text-sm font-medium text-muted transition-colors hover:bg-background hover:text-red-500 disabled:cursor-not-allowed disabled:opacity-50"
             @click="handleClearCompleted"
           >
-            Clear completed
+            {{ isClearingCompleted ? "Clearing..." : "Clear completed" }}
           </button>
         </div>
+
+        <p
+          v-if="clearCompletedError"
+          role="alert"
+          class="mb-3 text-sm text-red-500"
+        >
+          {{ clearCompletedError }}
+        </p>
+        <p
+          v-if="isRefreshingBulkDelete"
+          role="status"
+          class="mb-3 text-sm text-muted"
+        >
+          Refreshing your task list...
+        </p>
+        <button
+          v-if="isBulkDeleteUnresolved"
+          type="button"
+          :disabled="
+            isRefreshingBulkDelete ||
+            pendingDeleteTaskIds.size > 0 ||
+            hasPendingCompletion
+          "
+          class="mb-3 text-sm font-medium underline disabled:cursor-not-allowed disabled:opacity-50"
+          @click="refreshUnresolvedBulkDelete"
+        >
+          {{
+            isRefreshingBulkDelete
+              ? "Refreshing task list..."
+              : "Refresh task list"
+          }}
+        </button>
 
         <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           <article
@@ -430,12 +439,14 @@ onMounted(() => {
                 Completed
               </span>
 
-              <input
-                type="checkbox"
-                :checked="task.is_completed"
-                class="h-4 w-4 shrink-0 cursor-pointer accent-primary"
-                :aria-label="`Mark ${task.title} as incomplete`"
-                @change="handleToggleComplete(task)"
+              <PersonalTaskCompletionToggle
+                :task-title="task.title"
+                :is-completed="task.is_completed"
+                :is-pending="
+                  completionPendingTaskIds.has(task.id) || isBulkDeletionLocked
+                "
+                :error="completionErrors.get(task.id) ?? null"
+                @toggle="handleToggleComplete(task)"
               />
             </div>
 
@@ -466,7 +477,8 @@ onMounted(() => {
               <div class="mt-3 flex justify-end gap-2">
                 <button
                   type="button"
-                  class="rounded-lg px-3 py-1.5 text-sm text-muted transition-colors hover:bg-background hover:text-foreground"
+                  :disabled="isCreating"
+                  class="rounded-lg px-3 py-1.5 text-sm text-muted transition-colors hover:bg-background hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
                   @click="openEditModal(task)"
                 >
                   Edit
@@ -474,12 +486,54 @@ onMounted(() => {
 
                 <button
                   type="button"
-                  class="rounded-lg px-3 py-1.5 text-sm text-muted transition-colors hover:bg-background hover:text-red-500"
+                  :disabled="
+                    pendingDeleteTaskIds.has(task.id) ||
+                    unresolvedDeleteTaskIds.has(task.id) ||
+                    completionPendingTaskIds.has(task.id) ||
+                    isBulkDeletionLocked
+                  "
+                  class="rounded-lg px-3 py-1.5 text-sm text-muted transition-colors hover:bg-background hover:text-red-500 disabled:cursor-not-allowed disabled:opacity-50"
                   @click="handleDeleteTask(task.id)"
                 >
-                  Delete
+                  {{
+                    pendingDeleteTaskIds.has(task.id)
+                      ? "Deleting..."
+                      : "Delete"
+                  }}
                 </button>
               </div>
+              <p
+                v-if="deleteTaskErrors[task.id]"
+                role="alert"
+                class="mt-2 text-right text-xs text-red-500"
+              >
+                {{ deleteTaskErrors[task.id] }}
+              </p>
+              <p
+                v-if="refreshingDeleteTaskIds.has(task.id)"
+                role="status"
+                class="mt-2 text-right text-xs text-muted"
+              >
+                Checking deletion status...
+              </p>
+              <button
+                v-if="unresolvedDeleteTaskIds.has(task.id)"
+                type="button"
+                :disabled="
+                  refreshingDeleteTaskIds.has(task.id) ||
+                  pendingDeleteTaskIds.size > 0 ||
+                  hasPendingCompletion ||
+                  isClearingCompleted
+                "
+                class="mt-2 text-right text-xs font-medium underline disabled:cursor-not-allowed disabled:opacity-50"
+                @click="refreshUnresolvedDelete(task.id)"
+              >
+                {{
+                  refreshingDeleteTaskIds.has(task.id)
+                    ? "Refreshing task status..."
+                    : "Refresh task status"
+                }}
+              </button>
             </div>
           </article>
         </div>
@@ -491,12 +545,14 @@ onMounted(() => {
     <div
       v-if="showCreateModal"
       class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
-      @click.self="showCreateModal = false"
+      @click.self="dismissTaskForm"
     >
       <section
+        ref="personalTaskDialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="create-personal-task-title"
+        tabindex="-1"
         class="w-full max-w-lg rounded-2xl border border-border bg-surface p-6 shadow-xl"
       >
         <!-- Modal heading -->
@@ -512,9 +568,10 @@ onMounted(() => {
 
           <button
             type="button"
+            :disabled="isCreating"
             aria-label="Close dialog"
-            class="rounded-lg px-2 py-1 text-muted hover:bg-background hover:text-foreground"
-            @click="showCreateModal = false"
+            class="rounded-lg px-2 py-1 text-muted hover:bg-background hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+            @click="dismissTaskForm"
           >
             ✕
           </button>
@@ -527,11 +584,13 @@ onMounted(() => {
               Task title <span class="text-red-500">*</span>
             </label>
             <input
+              ref="taskTitleInput"
               id="task-title"
               v-model="newTask.title"
               type="text"
               required
               maxlength="200"
+              :disabled="isCreating"
               placeholder="e.g. Buy groceries"
               class="w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm text-foreground outline-none focus:ring-2 focus:ring-muted"
             />
@@ -549,6 +608,7 @@ onMounted(() => {
               v-model="newTask.description"
               rows="8"
               maxlength="5000"
+              :disabled="isCreating"
               placeholder="Add more details..."
               class="w-full resize-y rounded-lg border border-border bg-background px-3 py-2.5 text-sm text-foreground outline-none focus:ring-2 focus:ring-muted"
             />
@@ -561,6 +621,7 @@ onMounted(() => {
             <select
               id="task-priority"
               v-model="newTask.priority"
+              :disabled="isCreating"
               class="w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm text-foreground outline-none focus:ring-2 focus:ring-muted"
             >
               <option value="low">Low</option>
@@ -573,7 +634,11 @@ onMounted(() => {
             <label for="task-due-date" class="mb-2 block text-sm font-medium">
               Due date <span class="text-muted">(optional)</span>
             </label>
-            <DatePicker id="task-due-date" v-model="newTask.due_date" />
+            <DatePicker
+              id="task-due-date"
+              v-model="newTask.due_date"
+              :disabled="isCreating"
+            />
           </div>
 
           <p v-if="createError" role="alert" class="text-sm text-red-500">
@@ -583,8 +648,9 @@ onMounted(() => {
           <div class="flex justify-end gap-3 pt-2">
             <button
               type="button"
-              class="cursor-pointer rounded-lg border border-border px-4 py-2.5 text-sm font-medium hover:bg-background"
-              @click="showCreateModal = false"
+              :disabled="isCreating"
+              class="cursor-pointer rounded-lg border border-border px-4 py-2.5 text-sm font-medium hover:bg-background disabled:cursor-not-allowed disabled:opacity-50"
+              @click="dismissTaskForm"
             >
               Cancel
             </button>

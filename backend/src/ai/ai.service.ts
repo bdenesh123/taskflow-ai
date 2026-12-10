@@ -11,19 +11,57 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { ApiError, Content, GoogleGenAI } from '@google/genai';
+import OpenAI, { APIConnectionError, APIError } from 'openai';
+import { toResponseInputItems } from 'openai/lib/responses/ResponseInputItems';
 import { Knex } from 'knex';
 import { KNEX_CONNECTION } from '../database/database.constants';
 import { ChatDto } from './dto/chat.dto';
+import { OPENAI_CLIENT } from './ai-client.provider';
 import { AiContextService, type AiProjectContext } from './ai-context.service';
 import {
   AiGenerationRequestService,
   type AiGenerationErrorCode,
 } from './ai-generation-request.service';
+import { AiToolExecutor } from './ai-tool.executor';
 import { AiConversation } from './models/ai-conversation.model';
 import { AiGenerationRequest } from './models/ai-generation-request.model';
 import { AiMessage } from './models/ai-message.model';
 import { createAiRequestFingerprint } from './ai-request-fingerprint';
+import { getProjectDetailsDeclaration } from './tools/project-tools';
+import { getTasksDeclaration } from './tools/task-tools';
+
+const MAX_FUNCTION_CALLING_ROUNDS = 3;
+const MAX_CONVERSATION_HISTORY_MESSAGES = 20;
+const DEFAULT_OPENAI_MODEL = 'gpt-6-luna';
+const TRANSIENT_RETRY_ERROR_CODES = new Set<string>([
+  'provider_unavailable',
+  'rate_limited',
+]);
+const OPENAI_TOOLS: OpenAI.Responses.Tool[] = [
+  getTasksDeclaration,
+  getProjectDetailsDeclaration,
+];
+
+function redactProviderDiagnostic(
+  value: string | null | undefined,
+): string | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+
+  return value
+    .replace(
+      /\bauthorization\s*[:=]\s*(?:bearer\s+)?[^\s,;]+/gi,
+      'Authorization=[REDACTED]',
+    )
+    .replace(/\bbearer\s+[^\s,;]+/gi, 'Bearer [REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/gi, '[REDACTED]')
+    .replace(
+      /\b((?:openai[_-])?(?:api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|credential|password|secret)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1[REDACTED]',
+    )
+    .replace(/[\r\n]/g, ' ');
+}
 
 interface GenerationInputs {
   requestId: string;
@@ -35,19 +73,108 @@ interface GenerationInputs {
 
 class PermanentRecoveryPreparationError extends Error {}
 
+type RetryClaimResult =
+  | { kind: 'claimed'; request: AiGenerationRequest }
+  | { kind: 'pending' }
+  | { kind: 'completed'; conversationId: string; response: string };
+
+export interface AiConversationSummary {
+  id: string;
+  title: string | null;
+  project_id: string | null;
+  updated_at: Date;
+}
+
+export interface AiConversationDetails extends AiConversationSummary {
+  created_at: Date;
+  messages: Array<Pick<AiMessage, 'id' | 'role' | 'content' | 'created_at'>>;
+}
+
 @Injectable()
 export class AiService {
   private readonly logger = new Logger(AiService.name);
-  private readonly ai: GoogleGenAI;
+  private readonly model: string;
 
   constructor(
     config: ConfigService,
     @Inject(KNEX_CONNECTION) private readonly knex: Knex,
     private readonly aiContextService: AiContextService,
     private readonly aiGenerationRequestService: AiGenerationRequestService,
+    private readonly aiToolExecutor: AiToolExecutor,
+    @Inject(OPENAI_CLIENT) private readonly openai: OpenAI,
   ) {
-    this.ai = new GoogleGenAI({
-      apiKey: config.getOrThrow<string>('GEMINI_API_KEY'),
+    this.model =
+      config.get<string>('OPENAI_MODEL')?.trim() || DEFAULT_OPENAI_MODEL;
+  }
+
+  async listConversations(userId: string): Promise<AiConversationSummary[]> {
+    return AiConversation.query(this.knex)
+      .select('id', 'title', 'project_id', 'updated_at')
+      .where('user_id', userId)
+      .whereNull('deleted_at')
+      .orderBy('updated_at', 'desc');
+  }
+
+  async getConversation(
+    userId: string,
+    conversationId: string,
+  ): Promise<AiConversationDetails> {
+    this.validateConversationId(conversationId);
+
+    return this.knex.transaction(async (trx) => {
+      const conversation = await AiConversation.query(trx)
+        .findById(conversationId)
+        .where('user_id', userId)
+        .whereNull('deleted_at')
+        .forUpdate();
+
+      if (!conversation) {
+        throw new NotFoundException('Conversation not found');
+      }
+
+      const messages = await AiMessage.query(trx)
+        .select('id', 'role', 'content', 'created_at')
+        .where('conversation_id', conversationId)
+        .orderBy('created_at', 'asc')
+        .orderBy('id', 'asc');
+
+      return {
+        id: conversation.id,
+        title: conversation.title,
+        project_id: conversation.project_id,
+        created_at: conversation.created_at,
+        updated_at: conversation.updated_at,
+        messages,
+      };
+    });
+  }
+
+  async deleteConversation(
+    userId: string,
+    conversationId: string,
+  ): Promise<void> {
+    this.validateConversationId(conversationId);
+
+    await this.knex.transaction(async (trx) => {
+      const conversation = await AiConversation.query(trx)
+        .findById(conversationId)
+        .where('user_id', userId)
+        .whereNull('deleted_at')
+        .forUpdate();
+
+      if (!conversation) {
+        throw new NotFoundException('Conversation not found');
+      }
+
+      const deletedRows = await AiConversation.query(trx)
+        .delete()
+        .where('id', conversationId)
+        .where('user_id', userId)
+        .whereNull('deleted_at');
+
+      if (deletedRows !== 1) {
+        throw new NotFoundException('Conversation not found');
+      }
     });
   }
 
@@ -116,6 +243,16 @@ export class AiService {
             deleted_at: null,
           });
           transactionConversationId = conversation.id;
+        } else {
+          const conversation = await AiConversation.query(trx)
+            .findById(transactionConversationId)
+            .where('user_id', userId)
+            .whereNull('deleted_at')
+            .forUpdate();
+
+          if (!conversation) {
+            throw new NotFoundException('Conversation not found');
+          }
         }
 
         const userMessage = await AiMessage.query(trx).insert({
@@ -140,15 +277,11 @@ export class AiService {
           throw claimConflict;
         }
 
-        const messages = await AiMessage.query(trx)
-          .where('conversation_id', transactionConversationId)
-          .whereRaw('(created_at < ? OR (created_at = ? AND id <= ?))', [
-            userMessage.created_at,
-            userMessage.created_at,
-            userMessage.id,
-          ])
-          .orderBy('created_at', 'asc')
-          .orderBy('id', 'asc');
+        const messages = await this.loadConversationHistory(
+          transactionConversationId,
+          userMessage,
+          trx,
+        );
 
         return {
           conversationId: transactionConversationId,
@@ -180,40 +313,194 @@ export class AiService {
       );
     }
 
-    const transitionedToProviderStarted = await this.knex.transaction((trx) =>
-      this.aiGenerationRequestService.transitionToProviderStarted(
-        trx,
+    try {
+      const transition = await this.transitionToProviderStarted(
         acceptedRequest.requestId,
-      ),
-    );
+        userId,
+        acceptedRequest.conversationId,
+      );
 
-    if (!transitionedToProviderStarted) {
-      const currentRequest =
-        await this.aiGenerationRequestService.findByIdempotencyKey(
+      if (!transition.conversationExists) {
+        throw new NotFoundException('Conversation not found');
+      }
+
+      if (!transition.transitioned) {
+        const currentRequest =
+          await this.aiGenerationRequestService.findByIdempotencyKey(
+            userId,
+            idempotencyKey,
+          );
+        if (!currentRequest) {
+          throw new InternalServerErrorException(
+            'The AI generation request could not be found after its processing transition failed.',
+          );
+        }
+
+        return await this.replayExistingRequest(
           userId,
-          idempotencyKey,
-        );
-      if (!currentRequest) {
-        throw new InternalServerErrorException(
-          'The AI generation request could not be found after its processing transition failed.',
+          dto,
+          currentRequest,
+          requestHash,
         );
       }
 
-      return this.replayExistingRequest(
+      return await this.generateAndPersistResponse({
+        requestId: acceptedRequest.requestId,
         userId,
-        dto,
-        currentRequest,
-        requestHash,
+        conversationId: acceptedRequest.conversationId,
+        messages: acceptedRequest.messages,
+        projectContext,
+      });
+    } catch (error) {
+      throw this.withAcceptedRequestMetadata(
+        error,
+        acceptedRequest.conversationId,
+      );
+    }
+  }
+
+  async retryFailedResponse(
+    userId: string,
+    idempotencyKey: string,
+  ): Promise<{ conversation_id: string; response: string }> {
+    const existingRequest =
+      await this.aiGenerationRequestService.findByIdempotencyKey(
+        userId,
+        idempotencyKey,
+      );
+    if (!existingRequest) {
+      throw new NotFoundException('Retryable generation request not found');
+    }
+
+    let claimResult: RetryClaimResult;
+    try {
+      claimResult = await this.knex.transaction(async (trx) => {
+        const conversation = await AiConversation.query(trx)
+          .findById(existingRequest.conversation_id)
+          .where('user_id', userId)
+          .whereNull('deleted_at')
+          .forUpdate();
+        if (!conversation) {
+          throw new NotFoundException('Conversation not found');
+        }
+
+        const request = await AiGenerationRequest.query(trx)
+          .findById(existingRequest.id)
+          .where('user_id', userId)
+          .forUpdate();
+        if (!request) {
+          throw new NotFoundException('Retryable generation request not found');
+        }
+
+        if (request.status === 'completed') {
+          const result =
+            await this.aiGenerationRequestService.evaluateExistingRequest(
+              request,
+              request.request_hash,
+            );
+          if (result.status === 'completed') {
+            return {
+              kind: 'completed',
+              conversationId: request.conversation_id,
+              response: result.response,
+            };
+          }
+        }
+
+        if (request.status === 'pending') {
+          return { kind: 'pending' };
+        }
+
+        if (
+          request.status !== 'failed' ||
+          request.error_code === null ||
+          !TRANSIENT_RETRY_ERROR_CODES.has(request.error_code) ||
+          request.tool_operations_started
+        ) {
+          throw new ConflictException(
+            'This AI generation is not eligible for retry.',
+          );
+        }
+
+        const latestMessage = await AiMessage.query(trx)
+          .select('id')
+          .where('conversation_id', request.conversation_id)
+          .orderBy('created_at', 'desc')
+          .orderBy('id', 'desc')
+          .first();
+        if (latestMessage?.id !== request.user_message_id) {
+          throw new ConflictException(
+            'This AI generation can no longer be retried because the conversation has changed.',
+          );
+        }
+
+        const claimed =
+          await this.aiGenerationRequestService.claimTransientRetry(
+            trx,
+            request.id,
+          );
+        if (claimed !== 1) {
+          return { kind: 'pending' };
+        }
+
+        request.status = 'pending';
+        request.processing_stage = 'claimed';
+        request.error_code = null;
+        request.updated_at = new Date();
+        return { kind: 'claimed', request };
+      });
+    } catch (error) {
+      throw this.withAcceptedRequestMetadata(
+        error,
+        existingRequest.conversation_id,
+        false,
       );
     }
 
-    return this.generateAndPersistResponse({
-      requestId: acceptedRequest.requestId,
-      userId,
-      conversationId: acceptedRequest.conversationId,
-      messages: acceptedRequest.messages,
-      projectContext,
-    });
+    if (claimResult.kind === 'completed') {
+      return {
+        conversation_id: claimResult.conversationId,
+        response: claimResult.response,
+      };
+    }
+
+    if (claimResult.kind === 'pending') {
+      throw this.withAcceptedRequestMetadata(
+        new ConflictException(
+          'A request with this idempotency key is still pending',
+        ),
+        existingRequest.conversation_id,
+        true,
+      );
+    }
+
+    try {
+      const inputs = await this.prepareRecoveryInputs(claimResult.request);
+      const transition = await this.transitionToProviderStarted(
+        claimResult.request.id,
+        userId,
+        claimResult.request.conversation_id,
+      );
+      if (!transition.transitioned) {
+        throw this.withAcceptedRequestMetadata(
+          new ConflictException(
+            'A request with this idempotency key is still pending',
+          ),
+          claimResult.request.conversation_id,
+          true,
+        );
+      }
+
+      return await this.generateAndPersistResponse({
+        requestId: claimResult.request.id,
+        ...inputs,
+      });
+    } catch (error) {
+      throw this.withAcceptedRequestMetadata(
+        error,
+        claimResult.request.conversation_id,
+      );
+    }
   }
 
   async recoverClaimedRequest(
@@ -242,15 +529,14 @@ export class AiService {
       return;
     }
 
-    const transitionedToProviderStarted = await this.knex.transaction((trx) =>
-      this.aiGenerationRequestService.transitionToProviderStarted(
-        trx,
-        request.id,
-        staleCutoff,
-      ),
+    const transition = await this.transitionToProviderStarted(
+      request.id,
+      request.user_id,
+      request.conversation_id,
+      staleCutoff,
     );
 
-    if (!transitionedToProviderStarted) {
+    if (!transition.transitioned) {
       return;
     }
 
@@ -286,15 +572,10 @@ export class AiService {
       );
     }
 
-    const messages = await AiMessage.query(this.knex)
-      .where('conversation_id', request.conversation_id)
-      .whereRaw('(created_at < ? OR (created_at = ? AND id <= ?))', [
-        userMessage.created_at,
-        userMessage.created_at,
-        userMessage.id,
-      ])
-      .orderBy('created_at', 'asc')
-      .orderBy('id', 'asc');
+    const messages = await this.loadConversationHistory(
+      request.conversation_id,
+      userMessage,
+    );
 
     if (!messages.some((message) => message.id === userMessage.id)) {
       throw new PermanentRecoveryPreparationError(
@@ -316,6 +597,58 @@ export class AiService {
       messages,
       projectContext,
     };
+  }
+
+  private async loadConversationHistory(
+    conversationId: string,
+    throughMessage: Pick<AiMessage, 'created_at' | 'id'>,
+    trx?: Knex.Transaction,
+  ): Promise<AiMessage[]> {
+    const messages = await AiMessage.query(trx ?? this.knex)
+      .where('conversation_id', conversationId)
+      .whereRaw('(created_at < ? OR (created_at = ? AND id <= ?))', [
+        throughMessage.created_at,
+        throughMessage.created_at,
+        throughMessage.id,
+      ])
+      .orderBy('created_at', 'desc')
+      .orderBy('id', 'desc')
+      .limit(MAX_CONVERSATION_HISTORY_MESSAGES);
+
+    messages.reverse();
+    if (messages[0]?.role === 'assistant') {
+      messages.shift();
+    }
+
+    return messages;
+  }
+
+  private async transitionToProviderStarted(
+    requestId: string,
+    userId: string,
+    conversationId: string,
+    staleCutoff?: Date,
+  ): Promise<{ conversationExists: boolean; transitioned: boolean }> {
+    return this.knex.transaction(async (trx) => {
+      const conversation = await AiConversation.query(trx)
+        .findById(conversationId)
+        .where('user_id', userId)
+        .whereNull('deleted_at')
+        .forUpdate();
+
+      if (!conversation) {
+        return { conversationExists: false, transitioned: false };
+      }
+
+      const transitioned =
+        await this.aiGenerationRequestService.transitionToProviderStarted(
+          trx,
+          requestId,
+          staleCutoff,
+        );
+
+      return { conversationExists: true, transitioned };
+    });
   }
 
   private isPermanentRecoveryPreparationError(error: unknown): boolean {
@@ -363,38 +696,155 @@ export class AiService {
     messages,
     projectContext,
   }: GenerationInputs): Promise<{ conversation_id: string; response: string }> {
-    const contents: Content[] = messages.map((message) => ({
-      role: message.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: message.content }],
+    const input: OpenAI.Responses.ResponseInput = messages.map((message) => ({
+      role: message.role === 'assistant' ? 'assistant' : 'user',
+      content: message.content,
     }));
 
-    const systemInstruction = [
+    const instructions = [
       'You are Taskflow AI. Give concise, practical responses. Prefer short paragraphs and bullet points. Avoid unnecessary introductions, repetition, and lengthy explanations. Provide detailed explanations only when requested.',
       ...(projectContext
         ? [`Project context: ${JSON.stringify(projectContext)}`]
         : []),
     ].join('\n\n');
 
-    let response;
-    try {
-      response = await this.ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents,
-        config: {
-          systemInstruction,
-          maxOutputTokens: 300,
-        },
-      });
-    } catch (error) {
-      const failure = this.mapGeminiError(error);
-      await this.persistFailureState(requestId, failure.errorCode);
-      throw failure.exception;
+    let toolOperationsStarted = false;
+    const requestModel = async (): Promise<OpenAI.Responses.Response> => {
+      try {
+        return await this.openai.responses.create({
+          model: this.model,
+          input,
+          instructions,
+          max_output_tokens: 200,
+          tools: OPENAI_TOOLS,
+        });
+      } catch (error) {
+        const failure = this.mapOpenAiError(error);
+        const failurePersisted = await this.persistFailureState(
+          requestId,
+          failure.errorCode,
+        );
+        throw this.withRetryableMetadata(
+          failure.exception,
+          failure.retryable && failurePersisted && !toolOperationsStarted,
+        );
+      }
+    };
+
+    const failFunctionCallingRequest = async (
+      message: string,
+    ): Promise<InternalServerErrorException> => {
+      const error = new InternalServerErrorException(message);
+      await this.persistFailureState(requestId, 'unexpected_error');
+      return error;
+    };
+
+    let response: OpenAI.Responses.Response | undefined = await requestModel();
+    let functionCallingRounds = 0;
+
+    while (true) {
+      if (!response) {
+        break;
+      }
+
+      if (!Array.isArray(response.output)) {
+        throw await failFunctionCallingRequest(
+          'OpenAI returned a malformed response.',
+        );
+      }
+
+      const functionCalls = response.output.filter(
+        (item): item is OpenAI.Responses.ResponseFunctionToolCall =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          item.type === 'function_call',
+      );
+
+      if (functionCalls.length === 0) {
+        break;
+      }
+
+      if (functionCallingRounds >= MAX_FUNCTION_CALLING_ROUNDS) {
+        throw await failFunctionCallingRequest(
+          'OpenAI exceeded the maximum number of function-calling rounds.',
+        );
+      }
+
+      try {
+        input.push(...toResponseInputItems(response.output));
+      } catch {
+        throw await failFunctionCallingRequest(
+          'OpenAI returned unsupported function-call content.',
+        );
+      }
+
+      const functionOutputs: OpenAI.Responses.ResponseInputItem[] = [];
+      for (const functionCall of functionCalls) {
+        if (
+          typeof functionCall.call_id !== 'string' ||
+          functionCall.call_id.trim().length === 0 ||
+          typeof functionCall.name !== 'string' ||
+          functionCall.name.trim().length === 0 ||
+          typeof functionCall.arguments !== 'string'
+        ) {
+          throw await failFunctionCallingRequest(
+            'OpenAI returned a function call with invalid name, ID, or arguments.',
+          );
+        }
+
+        let argumentsValue: unknown;
+        try {
+          argumentsValue = JSON.parse(functionCall.arguments) as unknown;
+        } catch {
+          throw await failFunctionCallingRequest(
+            'OpenAI returned invalid JSON function arguments.',
+          );
+        }
+
+        try {
+          const updatedRows = await this.knex.transaction((trx) =>
+            this.aiGenerationRequestService.markToolOperationsStarted(
+              trx,
+              requestId,
+            ),
+          );
+          if (updatedRows !== 1) {
+            throw new InternalServerErrorException(
+              'The AI tool operation could not be recorded.',
+            );
+          }
+          toolOperationsStarted = true;
+
+          const result = await this.aiToolExecutor.execute(
+            userId,
+            functionCall.name,
+            argumentsValue,
+          );
+          const output = JSON.stringify(result);
+          if (typeof output !== 'string') {
+            throw new Error('The AI tool result could not be serialized.');
+          }
+          functionOutputs.push({
+            type: 'function_call_output',
+            call_id: functionCall.call_id,
+            output,
+          });
+        } catch {
+          await this.persistFailureState(requestId, 'unexpected_error');
+          this.throwStoredGenerationError('unexpected_error');
+        }
+      }
+
+      input.push(...functionOutputs);
+
+      functionCallingRounds += 1;
+      response = await requestModel();
     }
 
-    const text = response?.text;
-    if (!text?.trim()) {
+    const text = response?.output_text;
+    if (typeof text !== 'string' || !text.trim()) {
       const error = new InternalServerErrorException(
-        'Gemini returned an empty response',
+        'OpenAI returned an empty response',
       );
       await this.persistFailureState(requestId, 'empty_response');
       throw error;
@@ -402,6 +852,16 @@ export class AiService {
 
     const now = new Date();
     await this.knex.transaction(async (trx) => {
+      const conversation = await AiConversation.query(trx)
+        .findById(conversationId)
+        .where('user_id', userId)
+        .whereNull('deleted_at')
+        .forUpdate();
+
+      if (!conversation) {
+        throw new NotFoundException('Conversation not found');
+      }
+
       const assistantMessage = await AiMessage.query(trx).insert({
         conversation_id: conversationId,
         role: 'assistant',
@@ -488,55 +948,192 @@ export class AiService {
     );
   }
 
+  private validateConversationId(conversationId: string): void {
+    if (!/^\d+$/.test(conversationId)) {
+      throw new BadRequestException('Conversation ID must contain only digits');
+    }
+  }
+
   private async replayExistingRequest(
     userId: string,
     dto: ChatDto,
     request: AiGenerationRequest,
     requestHash: string,
   ): Promise<{ conversation_id: string; response: string }> {
-    await this.validateConversationAndGetProjectContext(
-      userId,
-      dto,
-      request.conversation_id,
-    );
-
-    const result =
-      await this.aiGenerationRequestService.evaluateExistingRequest(
-        request,
-        requestHash,
+    try {
+      await this.validateConversationAndGetProjectContext(
+        userId,
+        dto,
+        request.conversation_id,
       );
 
-    switch (result.status) {
-      case 'completed':
-        return {
-          conversation_id: request.conversation_id,
-          response: result.response,
-        };
-      case 'pending':
-        throw new ConflictException(
-          'A request with this idempotency key is still pending',
+      const result =
+        await this.aiGenerationRequestService.evaluateExistingRequest(
+          request,
+          requestHash,
         );
-      case 'failed':
-        this.throwStoredGenerationError(result.error_code);
+
+      switch (result.status) {
+        case 'completed':
+          return {
+            conversation_id: request.conversation_id,
+            response: result.response,
+          };
+        case 'pending':
+          throw new ConflictException(
+            'A request with this idempotency key is still pending',
+          );
+        case 'failed':
+          this.throwStoredGenerationError(
+            result.error_code,
+            this.isRetryableFailedRequest(request),
+          );
+      }
+    } catch (error) {
+      if (request.request_hash !== requestHash) {
+        throw error;
+      }
+
+      throw this.withAcceptedRequestMetadata(error, request.conversation_id);
     }
+  }
+
+  private withAcceptedRequestMetadata(
+    error: unknown,
+    conversationId: string,
+    retryableOverride?: boolean,
+  ): HttpException {
+    const status =
+      error instanceof HttpException
+        ? error.getStatus()
+        : HttpStatus.INTERNAL_SERVER_ERROR;
+    const errorResponse =
+      error instanceof HttpException ? error.getResponse() : undefined;
+    const responseObject =
+      typeof errorResponse === 'object' && errorResponse !== null
+        ? errorResponse
+        : undefined;
+    const responseMessage =
+      typeof errorResponse === 'string'
+        ? errorResponse
+        : responseObject && 'message' in responseObject
+          ? responseObject.message
+          : undefined;
+    const message =
+      typeof responseMessage === 'string' ||
+      (Array.isArray(responseMessage) &&
+        responseMessage.every(
+          (item): item is string => typeof item === 'string',
+        ))
+        ? responseMessage
+        : 'An error occurred while generating the AI response.';
+    const errorName =
+      responseObject && 'error' in responseObject
+        ? responseObject.error
+        : undefined;
+    const retryable =
+      retryableOverride ??
+      (responseObject &&
+      'retryable' in responseObject &&
+      typeof responseObject.retryable === 'boolean'
+        ? responseObject.retryable
+        : undefined);
+    const responseBody = {
+      statusCode: status,
+      message,
+      ...(typeof errorName === 'string' ? { error: errorName } : {}),
+      accepted: true,
+      conversation_id: conversationId,
+      ...(retryable === undefined ? {} : { retryable }),
+    };
+
+    if (error instanceof BadRequestException) {
+      return new BadRequestException(responseBody);
+    }
+    if (error instanceof ConflictException) {
+      return new ConflictException(responseBody);
+    }
+    if (error instanceof InternalServerErrorException) {
+      return new InternalServerErrorException(responseBody);
+    }
+    if (error instanceof NotFoundException) {
+      return new NotFoundException(responseBody);
+    }
+    if (error instanceof ServiceUnavailableException) {
+      return new ServiceUnavailableException(responseBody);
+    }
+
+    return new HttpException(responseBody, status);
+  }
+
+  private withRetryableMetadata(
+    error: Error,
+    retryable: boolean,
+  ): HttpException {
+    const status =
+      error instanceof HttpException
+        ? error.getStatus()
+        : HttpStatus.INTERNAL_SERVER_ERROR;
+    const errorResponse =
+      error instanceof HttpException ? error.getResponse() : undefined;
+    const responseObject =
+      typeof errorResponse === 'object' && errorResponse !== null
+        ? errorResponse
+        : undefined;
+    const responseBody = {
+      ...responseObject,
+      ...(typeof errorResponse === 'string' ? { message: errorResponse } : {}),
+      retryable,
+    };
+
+    if (error instanceof ServiceUnavailableException) {
+      return new ServiceUnavailableException(responseBody);
+    }
+
+    return new HttpException(responseBody, status);
+  }
+
+  private isRetryableFailedRequest(request: AiGenerationRequest): boolean {
+    return (
+      request.status === 'failed' &&
+      request.error_code !== null &&
+      TRANSIENT_RETRY_ERROR_CODES.has(request.error_code) &&
+      !request.tool_operations_started
+    );
   }
 
   private throwStoredGenerationError(
     errorCode: AiGenerationErrorCode | null,
+    retryable = false,
   ): never {
     switch (errorCode) {
+      case 'provider_unavailable':
       case 'gemini_unavailable':
-        throw new ServiceUnavailableException(
-          'AI service is temporarily unavailable. Please try again later.',
+        throw this.withRetryableMetadata(
+          new ServiceUnavailableException(
+            'AI service is temporarily unavailable. Please try again later.',
+          ),
+          retryable && errorCode === 'provider_unavailable',
         );
       case 'rate_limited':
-        throw new HttpException(
-          'AI service rate limit exceeded. Please try again later.',
-          HttpStatus.TOO_MANY_REQUESTS,
+        throw this.withRetryableMetadata(
+          new HttpException(
+            'AI service rate limit exceeded. Please try again later.',
+            HttpStatus.TOO_MANY_REQUESTS,
+          ),
+          retryable,
+        );
+      case 'quota_exhausted':
+        throw this.withRetryableMetadata(
+          new HttpException(
+            'AI usage quota has been reached. Please check the AI service account.',
+            HttpStatus.TOO_MANY_REQUESTS,
+          ),
+          false,
         );
       case 'empty_response':
         throw new InternalServerErrorException(
-          'Gemini returned an empty response',
+          'OpenAI returned an empty response',
         );
       case 'provider_error':
       case 'unexpected_error':
@@ -548,18 +1145,32 @@ export class AiService {
     }
   }
 
-  private mapGeminiError(error: unknown): {
+  private mapOpenAiError(error: unknown): {
     errorCode: AiGenerationErrorCode;
+    retryable: boolean;
     exception: Error;
   } {
-    if (error instanceof ApiError) {
+    if (error instanceof APIError) {
+      const requestId = error.headers?.get('x-request-id') ?? error.requestID;
+      const diagnostics = {
+        status: error.status ?? 'unknown',
+        code: redactProviderDiagnostic(error.code),
+        type: redactProviderDiagnostic(error.type),
+        request_id: redactProviderDiagnostic(requestId),
+        message: redactProviderDiagnostic(error.message),
+      };
       this.logger.error(
-        `Gemini API request failed with status ${error.status}: ${error.message}`,
+        `OpenAI API request failed: ${JSON.stringify(diagnostics)}`,
       );
 
-      if (error.status === 503) {
+      if (
+        error instanceof APIConnectionError ||
+        error.status === 408 ||
+        (error.status !== undefined && error.status >= 500)
+      ) {
         return {
-          errorCode: 'gemini_unavailable',
+          errorCode: 'provider_unavailable',
+          retryable: true,
           exception: new ServiceUnavailableException(
             'AI service is temporarily unavailable. Please try again later.',
           ),
@@ -567,10 +1178,14 @@ export class AiService {
       }
 
       if (error.status === 429) {
+        const quotaExhausted = error.code === 'insufficient_quota';
         return {
-          errorCode: 'rate_limited',
+          errorCode: quotaExhausted ? 'quota_exhausted' : 'rate_limited',
+          retryable: !quotaExhausted,
           exception: new HttpException(
-            'AI service rate limit exceeded. Please try again later.',
+            quotaExhausted
+              ? 'AI usage quota has been reached. Please check the AI service account.'
+              : 'AI service rate limit exceeded. Please try again later.',
             HttpStatus.TOO_MANY_REQUESTS,
           ),
         };
@@ -578,15 +1193,17 @@ export class AiService {
 
       return {
         errorCode: 'provider_error',
+        retryable: false,
         exception: new InternalServerErrorException(
           'An error occurred while generating the AI response.',
         ),
       };
     }
 
-    this.logger.error('Gemini request failed due to an unexpected error');
+    this.logger.error('OpenAI request failed due to an unexpected error');
     return {
       errorCode: 'unexpected_error',
+      retryable: false,
       exception: new InternalServerErrorException(
         'An error occurred while generating the AI response.',
       ),
@@ -596,7 +1213,7 @@ export class AiService {
   private async persistFailureState(
     requestId: string,
     errorCode: AiGenerationErrorCode,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       await this.knex.transaction(async (trx) => {
         const updatedRequests =
@@ -609,10 +1226,12 @@ export class AiService {
           throw new Error('Expected to fail exactly one pending request');
         }
       });
+      return true;
     } catch {
       this.logger.error(
         `Failed to persist failure status for AI generation request ${requestId}`,
       );
+      return false;
     }
   }
 }

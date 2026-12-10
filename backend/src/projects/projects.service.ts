@@ -76,117 +76,83 @@ export class ProjectsService {
   }
 
   async update(userId: string, projectId: string, dto: UpdateProjectDto) {
-    const project = await Project.query()
-      .findById(projectId)
-      .whereNull('deleted_at');
-
-    if (!project) {
-      throw new NotFoundException('Project not found');
-    }
-
-    if (project.owner_id !== userId) {
-      throw new ForbiddenException(
-        'Only the project owner can update this project',
-      );
-    }
-
-    const updates: Record<string, unknown> = {};
-
-    if (dto.name !== undefined) {
-      const name = dto.name.trim();
-
-      if (!name) {
-        throw new BadRequestException('Project name cannot be blank');
-      }
-
-      updates.name = name;
-    }
-
-    if (dto.description !== undefined) {
-      updates.description = dto.description?.trim() || null;
-    }
-
-    if (dto.status !== undefined) {
-      updates.status = dto.status;
-    }
-
-    if (dto.due_date !== undefined) {
-      updates.due_date = dto.due_date;
-    }
-
-    if (Object.keys(updates).length === 0) {
-      throw new BadRequestException('At least one field must be provided');
-    }
-
-    updates.updated_at = new Date();
-
-    return Project.query().patchAndFetchById(projectId, updates);
-  }
-
-  async softDelete(userId: string, projectId: string) {
-    const project = await Project.query()
-      .findById(projectId)
-      .whereNull('deleted_at');
-
-    if (!project) {
-      throw new NotFoundException('Project not found');
-    }
-
-    if (project.owner_id !== userId) {
-      throw new ForbiddenException(
-        'Only the project owner can delete this project',
-      );
-    }
-
-    await Project.query().patchAndFetchById(projectId, {
-      deleted_at: new Date(),
-      updated_at: new Date(),
-    });
-
-    return {
-      message: 'Project deleted successfully',
-    };
-  }
-
-  async addMember(
-    ownerId: string,
-    projectId: string,
-    dto: AddProjectMemberDto,
-  ) {
     return this.knex.transaction(async (trx) => {
-      const project = await Project.query(trx)
-        .findById(projectId)
-        .whereNull('deleted_at');
+      const project = await trx('projects')
+        .where({ id: projectId })
+        .whereNull('deleted_at')
+        .forUpdate()
+        .first();
 
       if (!project) {
         throw new NotFoundException('Project not found');
       }
 
-      if (project.owner_id !== ownerId) {
-        throw new ForbiddenException('Only the project owner can add members');
+      if (project.owner_id !== userId) {
+        throw new ForbiddenException(
+          'Only the project owner can update this project',
+        );
       }
 
-      const user = await trx('users').where({ id: dto.user_id }).first('id');
+      const updates: Record<string, unknown> = {};
 
-      if (!user) {
-        throw new NotFoundException('User not found');
+      if (dto.name !== undefined) {
+        const name = dto.name.trim();
+
+        if (!name) {
+          throw new BadRequestException('Project name cannot be blank');
+        }
+
+        updates.name = name;
       }
 
-      const [member] = await trx('project_members')
-        .insert({
-          project_id: projectId,
-          user_id: dto.user_id,
-          role: 'member',
-        })
-        .onConflict(['project_id', 'user_id'])
-        .ignore()
-        .returning('*');
-
-      if (!member) {
-        throw new ConflictException('User is already a member of this project');
+      if (dto.description !== undefined) {
+        updates.description = dto.description?.trim() || null;
       }
 
-      return member;
+      if (dto.status !== undefined) {
+        updates.status = dto.status;
+      }
+
+      if (dto.due_date !== undefined) {
+        updates.due_date = dto.due_date;
+      }
+
+      if (Object.keys(updates).length === 0) {
+        throw new BadRequestException('At least one field must be provided');
+      }
+
+      updates.updated_at = new Date();
+
+      return Project.query(trx).patchAndFetchById(projectId, updates);
+    });
+  }
+
+  async softDelete(userId: string, projectId: string) {
+    return this.knex.transaction(async (trx) => {
+      const project = await trx('projects')
+        .where({ id: projectId })
+        .whereNull('deleted_at')
+        .forUpdate()
+        .first();
+
+      if (!project) {
+        throw new NotFoundException('Project not found');
+      }
+
+      if (project.owner_id !== userId) {
+        throw new ForbiddenException(
+          'Only the project owner can delete this project',
+        );
+      }
+
+      await Project.query(trx).patchAndFetchById(projectId, {
+        deleted_at: new Date(),
+        updated_at: new Date(),
+      });
+
+      return {
+        message: 'Project deleted successfully',
+      };
     });
   }
 
@@ -227,12 +193,107 @@ export class ProjectsService {
       .orderBy('pm.joined_at', 'asc');
   }
 
+  async findEligibleMembers(ownerId: string, projectId: string) {
+    return this.knex.transaction(async (trx) => {
+      const project = await trx('projects')
+        .select('id', 'owner_id')
+        .where({ id: projectId })
+        .whereNull('deleted_at')
+        .forShare()
+        .first();
+
+      if (!project) {
+        throw new NotFoundException('Project not found');
+      }
+
+      if (project.owner_id !== ownerId) {
+        throw new ForbiddenException(
+          'Only the project owner can view eligible members',
+        );
+      }
+
+      return trx('users as u')
+        .select('u.id', 'u.name', 'u.email')
+        .whereNull('u.deactivated_at')
+        .whereNotExists(function () {
+          this.select('*')
+            .from('project_members as pm')
+            .where('pm.project_id', projectId)
+            .whereRaw('pm.user_id = u.id');
+        })
+        .orderBy('u.name', 'asc')
+        .orderBy('u.id', 'asc');
+    });
+  }
+
+  async addMember(
+    ownerId: string,
+    projectId: string,
+    dto: AddProjectMemberDto,
+  ) {
+    return this.knex.transaction(async (trx) => {
+      const project = await trx('projects')
+        .where({ id: projectId })
+        .whereNull('deleted_at')
+        .forUpdate()
+        .first();
+
+      if (!project) {
+        throw new NotFoundException('Project not found');
+      }
+
+      if (project.owner_id !== ownerId) {
+        throw new ForbiddenException('Only the project owner can add members');
+      }
+
+      const targetUser = await trx('users')
+        .select('id', 'deactivated_at')
+        .where({ id: dto.user_id })
+        .forUpdate()
+        .first();
+
+      if (!targetUser) {
+        throw new NotFoundException('User not found');
+      }
+
+      if (targetUser.deactivated_at !== null) {
+        throw new BadRequestException('Inactive users cannot be added');
+      }
+
+      const existingMembership = await trx('project_members')
+        .where({ project_id: projectId, user_id: dto.user_id })
+        .first();
+
+      if (existingMembership) {
+        throw new ConflictException('User is already a project member');
+      }
+
+      const [member] = await trx('project_members')
+        .insert({
+          project_id: projectId,
+          user_id: dto.user_id,
+          role: 'member',
+        })
+        .onConflict(['project_id', 'user_id'])
+        .ignore()
+        .returning('*');
+
+      if (!member) {
+        throw new ConflictException('User is already a project member');
+      }
+
+      return member;
+    });
+  }
+
   async removeMember(ownerId: string, projectId: string, userId: string) {
     return this.knex.transaction(async (trx) => {
       // 1. Check that the project exists and is not deleted.
-      const project = await Project.query(trx)
-        .findById(projectId)
-        .whereNull('deleted_at');
+      const project = await trx('projects')
+        .where({ id: projectId })
+        .whereNull('deleted_at')
+        .forUpdate()
+        .first();
 
       if (!project) {
         throw new NotFoundException('Project not found');
@@ -252,7 +313,18 @@ export class ProjectsService {
         );
       }
 
-      // 4. Check that the user is a member of this project.
+      // Account deactivation locks the user before tasks and memberships.
+      const targetUser = await trx('users')
+        .select('id')
+        .where({ id: userId })
+        .forUpdate()
+        .first();
+
+      if (!targetUser) {
+        throw new NotFoundException('Project member not found');
+      }
+
+      // 4. Check membership without locking it before task rows.
       const membership = await trx('project_members')
         .where({
           project_id: projectId,
@@ -319,7 +391,24 @@ export class ProjectsService {
         throw new BadRequestException('You are already the project owner');
       }
 
-      // 4. Verify the new owner is an existing project member.
+      // 4. Lock and verify the new owner is active.
+      const newOwner = await trx('users')
+        .select('id', 'deactivated_at')
+        .where({ id: dto.new_owner_id })
+        .forUpdate()
+        .first();
+
+      if (!newOwner) {
+        throw new NotFoundException('User not found');
+      }
+
+      if (newOwner.deactivated_at !== null) {
+        throw new BadRequestException(
+          'Inactive users cannot become project owners',
+        );
+      }
+
+      // 5. Verify the new owner is an existing project member.
       const newOwnerMembership = await trx('project_members')
         .where({
           project_id: projectId,
@@ -334,21 +423,18 @@ export class ProjectsService {
         );
       }
 
-      // 5. Update the project's actual owner.
+      // 6. Update the project's actual owner.
       await trx('projects').where({ id: projectId }).update({
         owner_id: dto.new_owner_id,
         updated_at: new Date(),
       });
 
-      // 6. Demote the previous owner.
+      // 7. Demote any existing owner role before promoting the new owner.
       await trx('project_members')
-        .where({
-          project_id: projectId,
-          user_id: ownerId,
-        })
+        .where({ project_id: projectId, role: 'owner' })
         .update({ role: 'member' });
 
-      // 7. Promote the new owner.
+      // 8. Promote the new owner.
       await trx('project_members')
         .where({
           project_id: projectId,

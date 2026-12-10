@@ -33,7 +33,7 @@ defineProps<{
   updateTaskSuccess: string;
 
   // Delete task form
-  deletingTaskId: string | null;
+  deletingTaskIds: ReadonlySet<string>;
   deleteTaskError: string;
   deleteTaskSuccess: string;
 
@@ -223,9 +223,7 @@ defineEmits<{
                 $emit(
                   'update:newTaskStatus',
                   ($event.target as HTMLSelectElement).value as
-                    | 'todo'
-                    | 'in_progress'
-                    | 'done',
+                    'todo' | 'in_progress' | 'done',
                 )
               "
             >
@@ -249,9 +247,7 @@ defineEmits<{
                 $emit(
                   'update:newTaskPriority',
                   ($event.target as HTMLSelectElement).value as
-                    | 'low'
-                    | 'medium'
-                    | 'high',
+                    'low' | 'medium' | 'high',
                 )
               "
             >
@@ -431,11 +427,11 @@ defineEmits<{
           <!-- Delete -->
           <button
             type="button"
-            :disabled="deletingTaskId === task.id"
+            :disabled="deletingTaskIds.has(task.id)"
             class="cursor-pointer rounded-lg border border-border bg-background px-2 py-2 text-xs font-medium text-foreground transition-colors hover:bg-sidebar focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-50"
             @click="$emit('deleteTask', task.id)"
           >
-            {{ deletingTaskId === task.id ? "Deleting..." : "Delete" }}
+            {{ deletingTaskIds.has(task.id) ? "Deleting..." : "Delete" }}
           </button>
         </div>
 
@@ -557,9 +553,7 @@ defineEmits<{
                     $emit(
                       'update:editTaskStatus',
                       ($event.target as HTMLSelectElement).value as
-                        | 'todo'
-                        | 'in_progress'
-                        | 'done',
+                        'todo' | 'in_progress' | 'done',
                     )
                   "
                 >
@@ -586,9 +580,7 @@ defineEmits<{
                     $emit(
                       'update:editTaskPriority',
                       ($event.target as HTMLSelectElement).value as
-                        | 'low'
-                        | 'medium'
-                        | 'high',
+                        'low' | 'medium' | 'high',
                     )
                   "
                 >

@@ -15,6 +15,34 @@ import { UpdateTaskDto } from './dto/update-task.dto';
 import { CreateCommentDto } from './dto/create-comment.dto';
 import { UpdateCommentDto } from './dto/update-comment.dto';
 
+type AiTaskStatus = Task['status'];
+
+interface AiTaskStatusCount {
+  status: string;
+  count: string | number;
+}
+
+interface AiTaskRecord {
+  id: string;
+  title: string;
+  status: AiTaskStatus;
+  priority: Task['priority'];
+  due_date: string | null;
+  assignee_name: string | null;
+  description: string | null;
+}
+
+export interface AiTasksForProject {
+  totalCount: number;
+  countsByStatus: Record<AiTaskStatus, number>;
+  returnedCount: number;
+  truncated: boolean;
+  tasks: AiTaskRecord[];
+}
+
+const AI_TASK_RESULT_LIMIT = 20;
+const AI_TASK_DESCRIPTION_LIMIT = 500;
+
 @Injectable()
 export class TasksService {
   constructor(
@@ -110,6 +138,94 @@ export class TasksService {
         builder.select('id', 'name', 'email', 'avatar_url');
       })
       .orderBy('created_at', 'desc');
+  }
+
+  async findAiTasksForProject(
+    requesterId: string,
+    projectId: string,
+  ): Promise<AiTasksForProject> {
+    const project = await Project.query()
+      .findById(projectId)
+      .whereNull('deleted_at');
+
+    if (!project) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const membership = await this.knex('project_members')
+      .where({
+        project_id: projectId,
+        user_id: requesterId,
+      })
+      .first();
+
+    if (!membership) {
+      throw new NotFoundException('Project not found');
+    }
+
+    const statusRows = await this.knex<AiTaskStatusCount>('tasks')
+      .where('project_id', projectId)
+      .whereNull('deleted_at')
+      .select('status')
+      .count({ count: 'id' })
+      .groupBy('status');
+
+    const countsByStatus: Record<AiTaskStatus, number> = {
+      todo: 0,
+      in_progress: 0,
+      done: 0,
+    };
+    let totalCount = 0;
+
+    for (const row of statusRows) {
+      const count = Number(row.count);
+      totalCount += count;
+
+      switch (row.status) {
+        case 'todo':
+        case 'in_progress':
+        case 'done':
+          countsByStatus[row.status] = count;
+          break;
+      }
+    }
+
+    const tasks = await this.knex<AiTaskRecord>('tasks as task')
+      .leftJoin('users as assignee', 'task.assignee_id', 'assignee.id')
+      .where('task.project_id', projectId)
+      .whereNull('task.deleted_at')
+      .select(
+        'task.id',
+        'task.title',
+        'task.status',
+        'task.priority',
+        'task.due_date',
+        'assignee.name as assignee_name',
+        'task.description',
+      )
+      .orderBy('task.created_at', 'desc')
+      .limit(AI_TASK_RESULT_LIMIT);
+
+    return {
+      totalCount,
+      countsByStatus,
+      returnedCount: tasks.length,
+      truncated: totalCount > AI_TASK_RESULT_LIMIT,
+      tasks: tasks.map((task) => ({
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        priority: task.priority,
+        due_date: task.due_date,
+        assignee_name: task.assignee_name,
+        description:
+          task.description === null
+            ? null
+            : Array.from(task.description)
+                .slice(0, AI_TASK_DESCRIPTION_LIMIT)
+                .join(''),
+      })),
+    };
   }
 
   async update(

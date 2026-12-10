@@ -10,7 +10,7 @@ export class ChatDto {
   @IsString()
   @IsNotEmpty()
   @Matches(/\S/, { message: 'message must not be empty or whitespace' })
-  @MaxLength(4000)
+  @MaxLength(2000)
   message!: string;
 
   @IsOptional()

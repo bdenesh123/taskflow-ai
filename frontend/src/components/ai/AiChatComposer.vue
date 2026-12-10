@@ -1,0 +1,83 @@
+<script setup lang="ts">
+import { computed, ref } from "vue";
+import { LoaderCircle, Send } from "lucide-vue-next";
+
+const MAX_MESSAGE_LENGTH = 2000;
+
+const props = defineProps<{
+  isLoading: boolean;
+  disabled?: boolean;
+}>();
+
+const emit = defineEmits<{
+  submit: [message: string];
+}>();
+
+const draft = ref("");
+
+const remainingCharacters = computed(
+  () => MAX_MESSAGE_LENGTH - draft.value.length,
+);
+
+const canSubmit = computed(
+  () => draft.value.trim().length > 0 && !props.isLoading && !props.disabled,
+);
+
+function submitMessage() {
+  const message = draft.value.trim();
+
+  if (!message || !canSubmit.value) {
+    return;
+  }
+
+  emit("submit", message);
+  draft.value = "";
+}
+</script>
+
+<template>
+  <form
+    class="rounded-2xl border border-border bg-surface p-3 shadow-sm"
+    @submit.prevent="submitMessage"
+  >
+    <label for="ai-message" class="sr-only"> Message Taskflow AI </label>
+
+    <textarea
+      id="ai-message"
+      v-model="draft"
+      rows="3"
+      :maxlength="MAX_MESSAGE_LENGTH"
+      :disabled="disabled || isLoading"
+      placeholder="Ask Taskflow AI anything..."
+      class="max-h-40 min-h-20 w-full resize-none bg-transparent px-2 py-1 text-sm leading-6 text-foreground outline-none placeholder:text-muted disabled:cursor-not-allowed disabled:opacity-60"
+      @keydown.enter.exact.prevent="submitMessage"
+    />
+
+    <div
+      class="mt-2 flex items-center justify-between border-t border-border pt-3"
+    >
+      <p class="text-xs text-muted">
+        Enter to send · Shift + Enter for a new line
+      </p>
+
+      <div class="flex items-center gap-3">
+        <span
+          class="text-xs tabular-nums"
+          :class="remainingCharacters < 100 ? 'text-muted' : 'text-muted'"
+        >
+          {{ remainingCharacters }}
+        </span>
+
+        <button
+          type="submit"
+          :disabled="!canSubmit"
+          class="flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-primary-foreground transition hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
+          aria-label="Send message"
+        >
+          <LoaderCircle v-if="isLoading" :size="17" class="animate-spin" />
+          <Send v-else :size="17" :stroke-width="1.8" />
+        </button>
+      </div>
+    </div>
+  </form>
+</template>

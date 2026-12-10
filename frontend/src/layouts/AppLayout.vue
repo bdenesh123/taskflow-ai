@@ -10,12 +10,25 @@ import {
   ListTodo,
   Menu,
   Settings,
+  Sparkles,
 } from "lucide-vue-next";
 import { onBeforeUnmount, ref, watch } from "vue";
+import { useOverlayFocus } from "../composables/useOverlayFocus";
 
 const { preference, setPreference } = useTheme();
 const isMobileMenuOpen = ref(false);
+const mobileMenuDrawer = ref<HTMLElement | null>(null);
+const closeMobileMenuButton = ref<HTMLButtonElement | null>(null);
+const mainContent = ref<HTMLElement | null>(null);
 let previousBodyOverflow = "";
+
+useOverlayFocus({
+  isOpen: isMobileMenuOpen,
+  container: mobileMenuDrawer,
+  initialFocus: closeMobileMenuButton,
+  fallbackFocus: mainContent,
+  onEscape: closeMobileMenu,
+});
 
 watch(isMobileMenuOpen, (isOpen) => {
   if (isOpen) {
@@ -45,6 +58,7 @@ const navigation = [
   { label: "My tasks", icon: CheckSquare, to: "/my-tasks" },
   { label: "Team members", icon: Users, to: "/team-members" },
   { label: "Personal tasks", icon: ListTodo, to: "/personal-tasks" },
+  { label: "AI Assistant", icon: Sparkles, to: "/ai" },
   { label: "Account Settings", icon: Settings, to: "/account-settings" },
 ];
 
@@ -165,6 +179,8 @@ function closeMobileMenu() {
             leave-to-class="-translate-x-full"
           >
             <aside
+              ref="mobileMenuDrawer"
+              tabindex="-1"
               class="absolute inset-y-0 left-0 flex w-72 max-w-[85vw] flex-col overflow-y-auto overscroll-contain touch-pan-y border-r border-border bg-sidebar p-4 shadow-xl"
             >
               <!-- Drawer heading -->
@@ -185,6 +201,7 @@ function closeMobileMenu() {
                 </RouterLink>
 
                 <button
+                  ref="closeMobileMenuButton"
                   type="button"
                   aria-label="Close navigation menu"
                   class="rounded-lg px-2 py-1 text-muted hover:bg-background hover:text-foreground"
@@ -280,7 +297,7 @@ function closeMobileMenu() {
     </Teleport>
 
     <!-- Main content -->
-    <main class="min-w-0 flex-1">
+    <main ref="mainContent" tabindex="-1" class="min-w-0 flex-1">
       <!-- Mobile header -->
       <header
         class="flex h-16 items-center justify-between border-b border-border px-4 md:hidden"

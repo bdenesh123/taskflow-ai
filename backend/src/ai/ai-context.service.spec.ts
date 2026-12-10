@@ -11,6 +11,7 @@ describe('AiContextService', () => {
     findOneForUser: jest.fn(),
   };
   const tasksService = {
+    findAiTasksForProject: jest.fn(),
     findAllForProject: jest.fn(),
   };
 
@@ -40,44 +41,32 @@ describe('AiContextService', () => {
       updated_at: new Date('2026-01-02'),
       deleted_at: null,
     });
-    tasksService.findAllForProject.mockResolvedValue([
-      {
-        id: 'task-456',
-        project_id: 'project-123',
-        creator_id: 'owner-123',
-        assignee_id: 'user-456',
-        title: 'Create wireframes',
-        description: 'Prepare the first pass',
-        status: 'in_progress',
-        priority: 'high',
-        due_date: '2026-12-15',
-        created_at: new Date('2026-01-03'),
-        updated_at: new Date('2026-01-04'),
-        deleted_at: null,
-        assignee: {
-          id: 'user-456',
-          name: 'Alex',
-          email: 'alex@example.com',
-          password_hash: 'secret',
-          avatar_url: 'https://example.com/alex.png',
+    tasksService.findAiTasksForProject.mockResolvedValue({
+      totalCount: 2,
+      countsByStatus: { todo: 1, in_progress: 1, done: 0 },
+      returnedCount: 2,
+      truncated: false,
+      tasks: [
+        {
+          id: 'task-456',
+          title: 'Create wireframes',
+          description: 'Prepare the first pass',
+          status: 'in_progress',
+          priority: 'high',
+          due_date: '2026-12-15',
+          assignee_name: 'Alex',
         },
-      },
-      {
-        id: 'task-789',
-        project_id: 'project-123',
-        creator_id: 'owner-123',
-        assignee_id: null,
-        title: 'Review copy',
-        description: null,
-        status: 'todo',
-        priority: 'medium',
-        due_date: null,
-        created_at: new Date('2026-01-05'),
-        updated_at: new Date('2026-01-06'),
-        deleted_at: null,
-        assignee: undefined,
-      },
-    ]);
+        {
+          id: 'task-789',
+          title: 'Review copy',
+          description: null,
+          status: 'todo',
+          priority: 'medium',
+          due_date: null,
+          assignee_name: null,
+        },
+      ],
+    });
 
     await expect(
       service.getProjectContext('user-123', 'project-123'),
@@ -113,10 +102,11 @@ describe('AiContextService', () => {
       'user-123',
       'project-123',
     );
-    expect(tasksService.findAllForProject).toHaveBeenCalledWith(
+    expect(tasksService.findAiTasksForProject).toHaveBeenCalledWith(
       'user-123',
       'project-123',
     );
+    expect(tasksService.findAllForProject).not.toHaveBeenCalled();
   });
 
   it('propagates project not-found errors', async () => {
@@ -127,7 +117,7 @@ describe('AiContextService', () => {
     await expect(
       service.getProjectContext('user-123', 'missing-project'),
     ).rejects.toBeInstanceOf(NotFoundException);
-    expect(tasksService.findAllForProject).not.toHaveBeenCalled();
+    expect(tasksService.findAiTasksForProject).not.toHaveBeenCalled();
   });
 
   it('propagates project authorization errors from task retrieval', async () => {
@@ -138,7 +128,7 @@ describe('AiContextService', () => {
       status: 'active',
       due_date: null,
     });
-    tasksService.findAllForProject.mockRejectedValue(
+    tasksService.findAiTasksForProject.mockRejectedValue(
       new ForbiddenException('Project not found'),
     );
 

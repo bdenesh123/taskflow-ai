@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, ref, toRef } from "vue";
 import { CalendarDays } from "lucide-vue-next";
-import { formatDate, parseDisplayDate } from "../../utils/date";
+import { useDatePicker } from "../../composables/useDatePicker";
 
 const props = defineProps<{
   modelValue: string | null | undefined;
@@ -13,42 +13,27 @@ const emit = defineEmits<{
   (event: "update:modelValue", value: string | null): void;
 }>();
 
-const displayValue = ref(formatDate(props.modelValue));
+const displayInput = ref<HTMLInputElement | null>(null);
 const calendarInput = ref<HTMLInputElement | null>(null);
-
-const calendarValue = computed(() => props.modelValue ?? "");
-
-watch(
-  () => props.modelValue,
-  (value) => {
-    displayValue.value = formatDate(value);
-  },
+const errorId = computed(() => (props.id ? `${props.id}-error` : undefined));
+const {
+  calendarValue,
+  displayValue,
+  handleCalendarChange: updateCalendarValue,
+  handleInput: updateDisplayValue,
+  validationError,
+} = useDatePicker(
+  toRef(props, "modelValue"),
+  (value) => emit("update:modelValue", value),
+  (message) => displayInput.value?.setCustomValidity(message),
 );
 
 function handleInput(event: Event) {
-  const value = (event.target as HTMLInputElement).value;
-
-  displayValue.value = value;
-
-  if (!value.trim()) {
-    emit("update:modelValue", null);
-    return;
-  }
-
-  const parsedDate = parseDisplayDate(value);
-
-  if (parsedDate) {
-    emit("update:modelValue", parsedDate);
-  }
+  updateDisplayValue((event.target as HTMLInputElement).value);
 }
 
 function handleCalendarChange(event: Event) {
-  const value = (event.target as HTMLInputElement).value;
-
-  if (!value) return;
-
-  displayValue.value = formatDate(value);
-  emit("update:modelValue", value);
+  updateCalendarValue((event.target as HTMLInputElement).value);
 }
 
 function openCalendar() {
@@ -59,15 +44,30 @@ function openCalendar() {
 <template>
   <div class="relative">
     <input
+      ref="displayInput"
       :id="id"
       type="text"
       :value="displayValue === '—' ? '' : displayValue"
       placeholder="DD/MM/YYYY"
       :disabled="disabled"
       maxlength="10"
+      :aria-invalid="validationError ? 'true' : undefined"
+      :aria-describedby="validationError ? errorId : undefined"
       @input="handleInput"
-      class="w-full rounded-lg border border-border bg-background px-3 py-2 pr-10 text-foreground placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-muted disabled:cursor-not-allowed disabled:opacity-50"
+      :class="[
+        'w-full rounded-lg border border-border bg-background px-3 py-2 pr-10 text-foreground placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-muted disabled:cursor-not-allowed disabled:opacity-50',
+        validationError ? 'border-red-500' : '',
+      ]"
     />
+
+    <p
+      v-if="validationError"
+      :id="errorId"
+      role="alert"
+      class="mt-1 text-sm text-red-500"
+    >
+      {{ validationError }}
+    </p>
 
     <button
       type="button"

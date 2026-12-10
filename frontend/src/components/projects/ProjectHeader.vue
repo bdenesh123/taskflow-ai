@@ -5,6 +5,7 @@ import DatePicker from "./DatePicker.vue";
 
 defineProps<{
   project: Project;
+  isProjectOwner: boolean;
 
   isEditing: boolean;
   isSavingProject: boolean;
@@ -20,6 +21,7 @@ defineProps<{
 
 defineEmits<{
   openEditForm: [];
+  deleteProject: [];
   submitUpdate: [];
   cancelEdit: [];
 
@@ -39,13 +41,22 @@ defineEmits<{
         {{ project.name }}
       </h1>
 
-      <button
-        type="button"
-        class="cursor-pointer shrink-0 rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-80"
-        @click="$emit('openEditForm')"
-      >
-        Edit project
-      </button>
+      <div v-if="isProjectOwner" class="flex flex-wrap gap-2">
+        <button
+          type="button"
+          class="cursor-pointer shrink-0 rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-80"
+          @click="$emit('openEditForm')"
+        >
+          Edit project
+        </button>
+        <button
+          type="button"
+          class="cursor-pointer shrink-0 rounded-lg bg-red-600 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600"
+          @click="$emit('deleteProject')"
+        >
+          Delete project
+        </button>
+      </div>
     </div>
 
     <p class="mt-2 text-sm text-muted">
@@ -54,7 +65,7 @@ defineEmits<{
 
     <!-- Edit project form -->
     <div
-      v-if="isEditing"
+      v-if="isProjectOwner && isEditing"
       class="mt-6 rounded-xl border border-border bg-surface p-6"
     >
       <h2 class="text-lg font-semibold">Edit project details</h2>

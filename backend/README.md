@@ -31,6 +31,69 @@
 $ npm install
 ```
 
+## AI provider configuration
+
+The backend uses OpenAI's Responses API. Configure these variables in the
+backend environment:
+
+```env
+OPENAI_API_KEY=
+OPENAI_MODEL=gpt-6-luna
+```
+
+`OPENAI_API_KEY` is required at startup. `OPENAI_MODEL` defaults to
+`gpt-6-luna` when omitted.
+
+## Fresh production database
+
+Use an approved, empty production database and a separate Node 24 runner
+containing this release's source, SQL file, six migrations and lockfile. Install
+dependencies with `npm ci --include=dev`; the production Docker image does not
+contain the TypeScript migration tools. Inject these environment variables into
+the runner without printing them or committing an environment file:
+
+- `NODE_ENV=production`
+- `DATABASE_URL`: the pooled production Neon connection.
+- `MIGRATIONS_DATABASE_URL`: the direct connection to the same production database.
+- `PROTECTED_DEVELOPMENT_DATABASE_URL`: the identity of the development database.
+- `TEST_DATABASE_URL`, if configured: the approved test database identity.
+
+Independently verify the Neon project, branch and database before proceeding.
+The guard compares configured identities but cannot establish that the supplied
+production and protected-development values are correct. Do not initialize
+concurrently with any other schema changes.
+
+From `backend`, run the legacy bootstrap once, then the Knex migrations:
+
+```sh
+npm run db:bootstrap:legacy
+```
+
+Verify `public` contains `users`, `projects`, `project_members`, `tasks`,
+`comments` and `personal_tasks` with their constraints and indexes. Then run:
+
+```sh
+npm run db:migrate
+```
+
+The bootstrap requires an existing, empty `public` schema and uses one
+transaction. It does not create AI or Knex migration bookkeeping tables. Stop
+on any error; if a commit or connection-close outcome is uncertain, inspect the
+database before retrying. Do not run the bootstrap on an existing installation.
+After migrations, verify `ai_conversations`, `ai_messages`,
+`ai_generation_requests`, their constraints and indexes, and these six entries
+in the Knex migration ledger, in order:
+
+1. `20261125135823_create_ai_conversations.ts`
+2. `20261125155856_create_ai_messages.ts`
+3. `20261130162000_add_project_id_to_ai_conversations.ts`
+4. `20261130235705_create_ai_generation_requests.ts`
+5. `20261204201500_add_processing_stage_to_ai_generation_requests.ts`
+6. `20261209140200_add_tool_operations_started_to_ai_generation_requests.ts`
+
+Knex loads a local `.env` if present; provide the production variables
+explicitly and avoid stale local configuration.
+
 ## Compile and run the project
 
 ```bash

@@ -17,13 +17,14 @@ defineProps<{
   isUpdatingComment: boolean;
   updateCommentError: string;
   updateCommentSuccess: string;
-  deletingCommentId: string | null;
+  deletingCommentIds: ReadonlySet<string>;
   deleteCommentError: string;
   deleteCommentSuccess: string;
 }>();
 
 defineEmits<{
   submitComment: [];
+  retryLoadComments: [];
   "update:newCommentContent": [value: string];
   editComment: [comment: Comment];
   submitUpdateComment: [];
@@ -56,7 +57,11 @@ defineEmits<{
     </p>
 
     <!-- Loading state -->
-    <div v-if="isLoadingComments" class="py-8 text-center text-sm text-muted">
+    <div
+      v-if="isLoadingComments"
+      role="status"
+      class="py-8 text-center text-sm text-muted"
+    >
       Loading comments...
     </div>
 
@@ -65,9 +70,17 @@ defineEmits<{
       v-else-if="commentsError"
       class="rounded-xl border border-border p-6 text-center"
     >
-      <p class="text-sm text-red-600">
+      <p role="alert" class="text-sm text-red-600">
         {{ commentsError }}
       </p>
+      <button
+        type="button"
+        class="mt-3 text-sm font-medium underline disabled:cursor-not-allowed disabled:opacity-50"
+        :disabled="isLoadingComments"
+        @click="$emit('retryLoadComments')"
+      >
+        Try again
+      </button>
     </div>
 
     <!-- Empty state -->
@@ -130,11 +143,13 @@ defineEmits<{
 
             <button
               type="button"
-              :disabled="deletingCommentId === comment.id"
+              :disabled="deletingCommentIds.has(comment.id)"
               class="cursor-pointer rounded-lg border border-border bg-background px-3 py-2 text-xs font-medium text-foreground transition-colors hover:bg-sidebar focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-50"
               @click="$emit('deleteComment', comment.id)"
             >
-              {{ deletingCommentId === comment.id ? "Deleting..." : "Delete" }}
+              {{
+                deletingCommentIds.has(comment.id) ? "Deleting..." : "Delete"
+              }}
             </button>
           </div>
         </div>

@@ -1,18 +1,38 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
-import { getProjects, createProject, type Project } from "../../api/projects";
+import {
+  createProject,
+  getProjects,
+  PROJECT_STATUS_OPTIONS,
+  type Project,
+  type ProjectStatus,
+} from "../../api/projects";
 import DatePicker from "../components/projects/DatePicker.vue";
+import { useOverlayFocus } from "../composables/useOverlayFocus";
 
 const projects = ref<Project[]>([]);
 const isLoading = ref(true);
 const errorMessage = ref("");
 const showCreateModal = ref(false);
+const createProjectDialog = ref<HTMLElement | null>(null);
+const projectNameInput = ref<HTMLInputElement | null>(null);
+const projectsHeading = ref<HTMLElement | null>(null);
 const projectName = ref("");
 const projectDescription = ref("");
-const projectStatus = ref("active");
+const projectStatus = ref<ProjectStatus>("active");
 const projectDueDate = ref("");
 const isCreating = ref(false);
 const createError = ref("");
+
+useOverlayFocus({
+  isOpen: showCreateModal,
+  container: createProjectDialog,
+  initialFocus: projectNameInput,
+  fallbackFocus: projectsHeading,
+  onEscape: () => {
+    showCreateModal.value = false;
+  },
+});
 
 async function loadProjects() {
   isLoading.value = true;
@@ -72,7 +92,13 @@ onMounted(loadProjects);
   <section class="p-6 md:p-8">
     <div class="mb-8 flex items-center justify-between gap-4">
       <div>
-        <h1 class="text-2xl font-semibold tracking-tight">Projects</h1>
+        <h1
+          ref="projectsHeading"
+          tabindex="-1"
+          class="text-2xl font-semibold tracking-tight"
+        >
+          Projects
+        </h1>
         <p class="mt-1 text-sm text-muted">
           Manage your projects and keep track of progress.
         </p>
@@ -148,9 +174,11 @@ onMounted(loadProjects);
       @click.self="showCreateModal = false"
     >
       <section
+        ref="createProjectDialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="create-project-title"
+        tabindex="-1"
         class="w-full max-w-lg rounded-2xl border border-border bg-surface p-6 shadow-xl"
       >
         <div class="flex items-start justify-between gap-4">
@@ -179,6 +207,7 @@ onMounted(loadProjects);
               Project name <span class="text-red-500">*</span>
             </label>
             <input
+              ref="projectNameInput"
               id="project-name"
               v-model="projectName"
               type="text"
@@ -214,9 +243,13 @@ onMounted(loadProjects);
               v-model="projectStatus"
               class="w-full rounded-lg border border-border bg-background px-3 py-2.5 text-sm text-foreground outline-none focus:ring-2 focus:ring-muted"
             >
-              <option value="active">Active</option>
-              <option value="completed">Completed</option>
-              <option value="archived">Archived</option>
+              <option
+                v-for="status in PROJECT_STATUS_OPTIONS"
+                :key="status.value"
+                :value="status.value"
+              >
+                {{ status.label }}
+              </option>
             </select>
           </div>
 

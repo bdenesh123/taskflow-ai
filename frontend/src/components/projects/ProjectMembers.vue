@@ -1,17 +1,19 @@
 <script setup lang="ts">
-import type { ProjectMember } from "../../../api/projects";
-import type { User } from "../../../api/users";
+import type {
+  EligibleProjectMember,
+  ProjectMember,
+} from "../../../api/projects";
 
 defineProps<{
   members: ProjectMember[];
   isLoadingMembers: boolean;
   membersError: string;
+  isProjectOwner: boolean;
 
   showAddMember: boolean;
-  users: User[];
   isLoadingUsers: boolean;
   usersError: string;
-  availableUsers: User[];
+  availableUsers: EligibleProjectMember[];
   selectedUserId: string;
   isAddingMember: boolean;
   addMemberError: string;
@@ -19,11 +21,15 @@ defineProps<{
 
   removingUserId: string;
   removeMemberError: string;
+  transferringUserId: string;
+  transferOwnershipError: string;
+  transferOwnershipSuccess: string;
 }>();
 
 defineEmits<{
   addMember: [];
   removeMember: [userId: string];
+  transferOwnership: [userId: string];
   loadMembers: [];
   loadUsers: [];
   submitAddMember: [];
@@ -43,8 +49,10 @@ defineEmits<{
       </div>
 
       <button
+        v-if="isProjectOwner"
         type="button"
         class="cursor-pointer shrink-0 rounded-lg bg-primary px-3 py-2 text-sm font-medium text-primary-foreground transition-opacity hover:opacity-80"
+        :disabled="transferringUserId !== ''"
         @click="$emit('addMember')"
       >
         + Add member
@@ -53,7 +61,7 @@ defineEmits<{
 
     <!-- Add member form -->
     <div
-      v-if="showAddMember"
+      v-if="isProjectOwner && showAddMember"
       class="mb-5 rounded-xl border border-border bg-surface p-5"
     >
       <h3 class="font-medium">Add a team member</h3>
@@ -68,7 +76,7 @@ defineEmits<{
           </label>
 
           <div v-if="isLoadingUsers" class="text-sm text-muted">
-            Loading users...
+            Loading eligible members...
           </div>
 
           <p v-else-if="usersError" class="text-sm text-red-500">
@@ -114,7 +122,7 @@ defineEmits<{
             v-if="!isLoadingUsers && !usersError && availableUsers.length === 0"
             class="mt-2 text-sm text-muted"
           >
-            All existing users are already members of this project.
+            No eligible active users are available to add.
           </p>
         </div>
 
@@ -209,20 +217,36 @@ defineEmits<{
 
         <!-- Actions -->
         <div
-          v-if="member.role !== 'owner'"
+          v-if="isProjectOwner && member.role !== 'owner'"
           class="mt-4 flex justify-end border-t border-border pt-4"
         >
           <button
             type="button"
             class="cursor-pointer rounded-lg border border-border bg-background px-3 py-2 text-xs font-medium text-foreground transition-colors hover:bg-sidebar focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-50"
-            :disabled="removingUserId !== ''"
+            :disabled="removingUserId !== '' || transferringUserId !== ''"
             @click="$emit('removeMember', member.user_id)"
           >
             {{ removingUserId === member.user_id ? "Removing..." : "Remove" }}
           </button>
+
+          <button
+            type="button"
+            class="ml-2 cursor-pointer rounded-lg border border-border bg-background px-3 py-2 text-xs font-medium text-foreground transition-colors hover:bg-sidebar focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-50"
+            :disabled="removingUserId !== '' || transferringUserId !== ''"
+            @click="$emit('transferOwnership', member.user_id)"
+          >
+            {{
+              transferringUserId === member.user_id
+                ? "Transferring..."
+                : "Make owner"
+            }}
+          </button>
         </div>
 
-        <div v-else class="mt-4 border-t border-border pt-4">
+        <div
+          v-else-if="member.role === 'owner'"
+          class="mt-4 border-t border-border pt-4"
+        >
           <p class="text-xs text-muted">Project owner</p>
         </div>
       </div>
@@ -230,6 +254,22 @@ defineEmits<{
 
     <p v-if="removeMemberError" role="alert" class="mt-3 text-sm text-red-500">
       {{ removeMemberError }}
+    </p>
+
+    <p
+      v-if="transferOwnershipError"
+      role="alert"
+      class="mt-3 text-sm text-red-500"
+    >
+      {{ transferOwnershipError }}
+    </p>
+
+    <p
+      v-if="transferOwnershipSuccess"
+      role="status"
+      class="mt-3 text-sm text-green-600"
+    >
+      {{ transferOwnershipSuccess }}
     </p>
   </section>
 </template>

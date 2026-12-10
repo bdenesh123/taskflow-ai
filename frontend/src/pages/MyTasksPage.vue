@@ -1,56 +1,33 @@
 <script setup lang="ts">
 import { onMounted, ref, computed } from "vue";
 
-import { getProjects, type Project } from "../../api/projects";
-import { getTasks, type Task } from "../../api/tasks";
+import type { Task } from "../../api/tasks";
 import type { AuthUser } from "../../api/auth";
 import { formatDate } from "../utils/date";
+import { useMyTasksData } from "../composables/useMyTasksData";
 
 const currentUser = ref<AuthUser | null>(
   JSON.parse(sessionStorage.getItem("taskflow_user") || "null"),
 );
 
-const projects = ref<Project[]>([]);
-const tasks = ref<Task[]>([]);
-
-const isLoading = ref(true);
-const pageError = ref("");
+const {
+  projects,
+  tasks,
+  isLoadingProjects,
+  projectsError,
+  failedTaskProjects,
+  retryingTaskProjects,
+  isLoading,
+  hasTaskLoadErrors,
+  isAllTaskRequestsFailed,
+  loadMyTasks,
+  retryFailedTaskProjects,
+} = useMyTasksData();
 
 const selectedStatus = ref("all");
 const selectedPriority = ref("all");
 const selectedProject = ref("all");
 const selectedSort = ref("due_date_asc");
-
-async function loadMyTasks() {
-  isLoading.value = true;
-  pageError.value = "";
-  projects.value = [];
-  tasks.value = [];
-
-  try {
-    projects.value = await getProjects();
-
-    const taskResults = await Promise.allSettled(
-      projects.value.map((project) => getTasks(project.id)),
-    );
-
-    tasks.value = taskResults
-      .filter(
-        (result): result is PromiseFulfilledResult<Task[]> =>
-          result.status === "fulfilled",
-      )
-      .flatMap((result) => result.value);
-
-    if (taskResults.some((result) => result.status === "rejected")) {
-      pageError.value = "Some project tasks could not be loaded.";
-    }
-  } catch (error) {
-    console.error("Failed to load tasks:", error);
-    pageError.value = "Unable to load your tasks.";
-  } finally {
-    isLoading.value = false;
-  }
-}
 
 const myTasks = computed(() =>
   tasks.value.filter(
@@ -159,33 +136,81 @@ onMounted(loadMyTasks);
       <article class="rounded-2xl border border-border bg-surface p-5">
         <p class="text-sm text-muted">Total tasks</p>
         <p class="mt-4 text-3xl font-semibold">
-          {{ isLoading ? "—" : totalTasks }}
+          {{
+            isLoading || projectsError || isAllTaskRequestsFailed
+              ? "—"
+              : totalTasks
+          }}
         </p>
-        <p class="mt-2 text-xs text-muted">All your assigned tasks</p>
+        <p class="mt-2 text-xs text-muted">
+          {{
+            projectsError || isAllTaskRequestsFailed
+              ? "Unavailable"
+              : hasTaskLoadErrors
+                ? "Partial data"
+                : "All your assigned tasks"
+          }}
+        </p>
       </article>
 
       <article class="rounded-2xl border border-border bg-surface p-5">
         <p class="text-sm text-muted">To Do</p>
         <p class="mt-4 text-3xl font-semibold">
-          {{ isLoading ? "—" : todoTasks.length }}
+          {{
+            isLoading || projectsError || isAllTaskRequestsFailed
+              ? "—"
+              : todoTasks.length
+          }}
         </p>
-        <p class="mt-2 text-xs text-muted">Tasks waiting to be started</p>
+        <p class="mt-2 text-xs text-muted">
+          {{
+            projectsError || isAllTaskRequestsFailed
+              ? "Unavailable"
+              : hasTaskLoadErrors
+                ? "Partial data"
+                : "Tasks waiting to be started"
+          }}
+        </p>
       </article>
 
       <article class="rounded-2xl border border-border bg-surface p-5">
         <p class="text-sm text-muted">In Progress</p>
         <p class="mt-4 text-3xl font-semibold">
-          {{ isLoading ? "—" : inProgressTasks.length }}
+          {{
+            isLoading || projectsError || isAllTaskRequestsFailed
+              ? "—"
+              : inProgressTasks.length
+          }}
         </p>
-        <p class="mt-2 text-xs text-muted">Tasks currently in progress</p>
+        <p class="mt-2 text-xs text-muted">
+          {{
+            projectsError || isAllTaskRequestsFailed
+              ? "Unavailable"
+              : hasTaskLoadErrors
+                ? "Partial data"
+                : "Tasks currently in progress"
+          }}
+        </p>
       </article>
 
       <article class="rounded-2xl border border-border bg-surface p-5">
         <p class="text-sm text-muted">Completed</p>
         <p class="mt-4 text-3xl font-semibold">
-          {{ isLoading ? "—" : completedTasks.length }}
+          {{
+            isLoading || projectsError || isAllTaskRequestsFailed
+              ? "—"
+              : completedTasks.length
+          }}
         </p>
-        <p class="mt-2 text-xs text-muted">Tasks you've completed</p>
+        <p class="mt-2 text-xs text-muted">
+          {{
+            projectsError || isAllTaskRequestsFailed
+              ? "Unavailable"
+              : hasTaskLoadErrors
+                ? "Partial data"
+                : "Tasks you've completed"
+          }}
+        </p>
       </article>
     </section>
     <!-- Status Filters -->
@@ -293,6 +318,38 @@ onMounted(loadMyTasks);
     </section>
     <!-- Task List -->
     <section class="mt-6">
+      <div
+        v-if="hasTaskLoadErrors && !isLoading"
+        role="alert"
+        class="mb-4 rounded-2xl border border-amber-500/30 bg-amber-500/5 p-5 text-sm"
+      >
+        <p class="font-medium">
+          {{
+            isAllTaskRequestsFailed
+              ? "Tasks could not be loaded for any project."
+              : "Task data is incomplete. Tasks from some projects are unavailable."
+          }}
+        </p>
+        <p class="mt-2 text-muted">Could not load:</p>
+        <ul class="mt-1 list-inside list-disc text-muted">
+          <li v-for="project in failedTaskProjects" :key="project.id">
+            {{ project.name }}
+          </li>
+        </ul>
+        <button
+          type="button"
+          class="mt-3 rounded-lg border border-border px-3 py-2 font-medium transition hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60"
+          :disabled="retryingTaskProjects"
+          @click="retryFailedTaskProjects"
+        >
+          {{
+            retryingTaskProjects
+              ? "Retrying failed projects..."
+              : "Retry failed projects"
+          }}
+        </button>
+      </div>
+
       <!-- Loading state -->
       <div
         v-if="isLoading"
@@ -301,12 +358,27 @@ onMounted(loadMyTasks);
         Loading your tasks...
       </div>
 
-      <!-- Error state -->
+      <!-- Project-list error state -->
       <div
-        v-else-if="pageError"
+        v-else-if="projectsError"
         class="rounded-2xl border border-border bg-surface p-10 text-center text-sm text-red-500"
       >
-        {{ pageError }}
+        <p>{{ projectsError }}</p>
+        <button
+          type="button"
+          class="mt-4 rounded-lg border border-border px-4 py-2 font-medium transition hover:bg-surface disabled:cursor-not-allowed disabled:opacity-60"
+          :disabled="isLoadingProjects"
+          @click="loadMyTasks"
+        >
+          {{ isLoadingProjects ? "Loading projects..." : "Retry loading projects" }}
+        </button>
+      </div>
+
+      <div
+        v-else-if="isAllTaskRequestsFailed"
+        class="rounded-2xl border border-border bg-surface p-10 text-center text-sm text-red-500"
+      >
+        No task data is available until a project request succeeds.
       </div>
 
       <!-- Empty state -->
@@ -314,9 +386,19 @@ onMounted(loadMyTasks);
         v-else-if="myTasks.length === 0"
         class="rounded-2xl border border-border bg-surface p-10 text-center"
       >
-        <h3 class="font-semibold">No tasks assigned to you</h3>
+        <h3 class="font-semibold">
+          {{
+            hasTaskLoadErrors
+              ? "No tasks found in the projects that loaded"
+              : "No tasks assigned to you"
+          }}
+        </h3>
         <p class="mt-2 text-sm text-muted">
-          Tasks assigned to you across your projects will appear here.
+          {{
+            hasTaskLoadErrors
+              ? "Other project task data could not be loaded."
+              : "Tasks assigned to you across your projects will appear here."
+          }}
         </p>
       </div>
 
