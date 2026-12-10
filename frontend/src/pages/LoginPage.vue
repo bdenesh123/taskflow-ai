@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ref } from "vue";
 import { useRouter } from "vue-router";
-import axios from "axios";
 import { login } from "../../api/auth";
+import { getLoginErrorMessage } from "../utils/loginError";
 
 const router = useRouter();
 
@@ -33,18 +33,7 @@ async function handleSubmit() {
 
     await router.push("/");
   } catch (error: unknown) {
-    if (axios.isAxiosError(error)) {
-      if (error.response?.status === 401) {
-        errorMessage.value = "Invalid email or password.";
-      } else if (!error.response) {
-        errorMessage.value =
-          "Unable to connect to the server. Please try again.";
-      } else {
-        errorMessage.value = "Something went wrong. Please try again.";
-      }
-    } else {
-      errorMessage.value = "Something went wrong. Please try again.";
-    }
+    errorMessage.value = getLoginErrorMessage(error);
   } finally {
     isLoading.value = false;
   }
@@ -131,7 +120,6 @@ async function handleSubmit() {
         </button>
       </form>
 
-      <!-- Sign-up link -->
       <p class="mt-8 text-center text-sm text-muted">
         Don't have an account?
 
@@ -139,7 +127,7 @@ async function handleSubmit() {
           to="/register"
           class="font-medium text-foreground underline-offset-4 hover:underline"
         >
-          Sign up
+          Create an account
         </RouterLink>
       </p>
 
