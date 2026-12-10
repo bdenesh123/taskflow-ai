@@ -2,7 +2,8 @@
 import { ref } from "vue";
 import { useRouter } from "vue-router";
 import { login } from "../../api/auth";
-import { getLoginErrorMessage } from "../utils/loginError";
+import LoginErrorAlert from "../components/auth/LoginErrorAlert.vue";
+import { getLoginErrorState } from "../utils/loginError";
 
 const router = useRouter();
 
@@ -10,10 +11,12 @@ const email = ref("");
 const password = ref("");
 const showPassword = ref(false);
 const errorMessage = ref("");
+const showRegistrationGuidance = ref(false);
 const isLoading = ref(false);
 
 async function handleSubmit() {
   errorMessage.value = "";
+  showRegistrationGuidance.value = false;
 
   if (!email.value.trim() || !password.value) {
     errorMessage.value = "Please enter your email and password.";
@@ -33,7 +36,9 @@ async function handleSubmit() {
 
     await router.push("/");
   } catch (error: unknown) {
-    errorMessage.value = getLoginErrorMessage(error);
+    const loginError = getLoginErrorState(error);
+    errorMessage.value = loginError.message;
+    showRegistrationGuidance.value = loginError.showRegistrationGuidance;
   } finally {
     isLoading.value = false;
   }
@@ -103,13 +108,11 @@ async function handleSubmit() {
           </div>
         </div>
 
-        <p
+        <LoginErrorAlert
           v-if="errorMessage"
-          role="alert"
-          class="text-sm text-red-600 dark:text-red-400"
-        >
-          {{ errorMessage }}
-        </p>
+          :message="errorMessage"
+          :show-registration-guidance="showRegistrationGuidance"
+        />
 
         <button
           type="submit"

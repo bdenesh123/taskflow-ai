@@ -1,15 +1,30 @@
 import axios from "axios";
 
-export function getLoginErrorMessage(error: unknown): string {
+export interface LoginErrorState {
+  message: string;
+  showRegistrationGuidance: boolean;
+}
+
+export function getLoginErrorState(error: unknown): LoginErrorState {
   if (axios.isAxiosError(error)) {
     if (error.response?.status === 401) {
-      return "Invalid email or password. Please check your credentials and try again.";
+      return {
+        message:
+          "Invalid email or password. Please check your credentials and try again.",
+        showRegistrationGuidance: true,
+      };
     }
 
     if (!error.response) {
-      return "Unable to connect to the server. Please try again.";
+      return {
+        message: "Unable to connect to the server. Please try again.",
+        showRegistrationGuidance: false,
+      };
     }
   }
 
-  return "Something went wrong. Please try again.";
+  return {
+    message: "Something went wrong. Please try again.",
+    showRegistrationGuidance: false,
+  };
 }

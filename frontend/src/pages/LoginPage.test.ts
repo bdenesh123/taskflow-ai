@@ -1,7 +1,8 @@
 import { createSSRApp } from "vue";
 import { renderToString } from "vue/server-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getLoginErrorMessage } from "../utils/loginError.js";
+import LoginErrorAlert from "../components/auth/LoginErrorAlert.vue";
+import { getLoginErrorState } from "../utils/loginError.js";
 
 vi.mock("vue-router", async (importOriginal) => {
   const vueRouter = await importOriginal<typeof import("vue-router")>();
@@ -28,15 +29,42 @@ describe("login page", () => {
     vi.unstubAllGlobals();
   });
 
-  it("shows a generic invalid-credentials message for HTTP 401", () => {
-    expect(
-      getLoginErrorMessage({
-        isAxiosError: true,
-        response: { status: 401 },
-      }),
-    ).toBe(
+  it("shows generic 401 guidance and a registration action", async () => {
+    const loginError = getLoginErrorState({
+      isAxiosError: true,
+      response: { status: 401 },
+    });
+    const app = createSSRApp(LoginErrorAlert, {
+      message: loginError.message,
+      showRegistrationGuidance: loginError.showRegistrationGuidance,
+    });
+    app.use(router);
+
+    const html = await renderToString(app);
+
+    expect(loginError.message).toBe(
       "Invalid email or password. Please check your credentials and try again.",
     );
+    expect(loginError.showRegistrationGuidance).toBe(true);
+    expect(html).toContain(loginError.message);
+    expect(html).toContain(
+      "If you&#39;re new to Taskflow AI, create an account to get started.",
+    );
+    expect(html).toContain('href="/register"');
+    expect(html).toContain("Create an account");
+    expect(router.resolve("/register").name).toBe("register");
+  });
+
+  it("keeps other login errors generic and without registration guidance", () => {
+    expect(
+      getLoginErrorState({
+        isAxiosError: true,
+        response: { status: 500 },
+      }),
+    ).toEqual({
+      message: "Something went wrong. Please try again.",
+      showRegistrationGuidance: false,
+    });
   });
 
   it("links account creation to the existing registration route", async () => {
