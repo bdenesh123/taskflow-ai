@@ -1,7 +1,10 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { ProjectsService } from '../projects/projects.service';
 import { TasksService } from '../tasks/tasks.service';
-import { getProjectDetailsDeclaration } from './tools/project-tools';
+import {
+  getProjectDetailsDeclaration,
+  listMyProjectsDeclaration,
+} from './tools/project-tools';
 import { getTasksDeclaration } from './tools/task-tools';
 
 function isArgumentObject(value: unknown): value is Record<string, unknown> {
@@ -18,7 +21,8 @@ export class AiToolExecutor {
   async execute(userId: string, toolName: string, toolArguments: unknown) {
     if (
       toolName !== getTasksDeclaration.name &&
-      toolName !== getProjectDetailsDeclaration.name
+      toolName !== getProjectDetailsDeclaration.name &&
+      toolName !== listMyProjectsDeclaration.name
     ) {
       throw new BadRequestException(`Unsupported AI tool: ${toolName}`);
     }
@@ -30,6 +34,23 @@ export class AiToolExecutor {
     }
 
     const argumentNames = Reflect.ownKeys(toolArguments);
+    if (toolName === listMyProjectsDeclaration.name) {
+      if (argumentNames.length !== 0) {
+        throw new BadRequestException(
+          `The ${toolName} tool does not accept arguments.`,
+        );
+      }
+
+      const projects = await this.projectsService.findAllForUser(userId);
+      return projects.map((project) => ({
+        id: project.id,
+        name: project.name,
+        description: project.description,
+        status: project.status,
+        due_date: project.due_date,
+      }));
+    }
+
     if (argumentNames.length !== 1 || argumentNames[0] !== 'projectId') {
       throw new BadRequestException(
         `The ${toolName} tool requires exactly one projectId argument.`,

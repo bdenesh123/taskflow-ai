@@ -19,14 +19,23 @@ import { AiGenerationRequestService } from './ai-generation-request.service';
 import { AiToolExecutor } from './ai-tool.executor';
 import { createAiRequestFingerprint } from './ai-request-fingerprint';
 import { AiService } from './ai.service';
-import { getProjectDetailsDeclaration } from './tools/project-tools';
+import {
+  getProjectDetailsDeclaration,
+  listMyProjectsDeclaration,
+} from './tools/project-tools';
 import { getTasksDeclaration } from './tools/task-tools';
 
 const mockResponsesCreate = jest.fn();
-const generalSystemInstruction =
-  'You are Taskflow AI. Give concise, practical responses. Prefer short paragraphs and bullet points. Avoid unnecessary introductions, repetition, and lengthy explanations. Provide detailed explanations only when requested.';
+const generalSystemInstruction = [
+  'You are Taskflow AI. Give concise, practical responses. Prefer short paragraphs and bullet points. Avoid unnecessary introductions, repetition, and lengthy explanations. Provide detailed explanations only when requested.',
+  'When a user asks what projects they have, asks to list or show projects, or asks about active projects, call list_my_projects instead of asking for a project ID. Present project names and relevant details naturally, say clearly if no projects are returned, and filter by status when active projects are requested. Use the returned list to identify a project by name; if multiple projects are plausible matches, ask the user to clarify. For project-specific operations, use the existing project-specific tools after identifying the project.',
+].join('\n\n');
 const testIdempotencyKey = 'test-idempotency-key';
-const aiTools = [getTasksDeclaration, getProjectDetailsDeclaration];
+const aiTools = [
+  listMyProjectsDeclaration,
+  getTasksDeclaration,
+  getProjectDetailsDeclaration,
+];
 const mockOpenAiClient = {
   responses: {
     create: (...args: unknown[]) => mockResponsesCreate(...args),
@@ -613,6 +622,94 @@ describe('AiService', () => {
       call_id: 'project-call',
       output: JSON.stringify(project),
     });
+  });
+
+  it('offers project discovery for a natural-language request without a project ID', async () => {
+    const userMessage = 'What projects do I have?';
+    const projects = [
+      {
+        id: '789',
+        name: 'Website redesign',
+        description: 'Refresh the marketing site',
+        status: 'active',
+        due_date: '2026-12-31',
+      },
+    ];
+    mockResponsesCreate
+      .mockResolvedValueOnce(
+        createFunctionCallResponse([
+          {
+            id: 'list-projects-call',
+            name: 'list_my_projects',
+            args: {},
+          },
+        ]),
+      )
+      .mockResolvedValueOnce(
+        createTextResponse('You have one project: Website redesign.'),
+      );
+    mockAiToolExecutor.execute.mockResolvedValueOnce(projects);
+
+    const userMessageInsertQuery = createQueryBuilder({
+      id: 'user-message-123',
+    });
+    const historyQuery = createQueryBuilder([
+      { role: 'user', content: userMessage },
+    ]);
+    defaultAssistantMessageInsertQuery = createQueryBuilder({
+      id: 'assistant-message-123',
+    });
+    jest
+      .spyOn(AiMessage, 'query')
+      .mockReset()
+      .mockReturnValueOnce(userMessageInsertQuery as never)
+      .mockReturnValueOnce(historyQuery as never)
+      .mockReturnValueOnce(defaultAssistantMessageInsertQuery as never)
+      .mockReturnValue(createQueryBuilder(undefined) as never);
+
+    await expect(
+      service.generateResponse(
+        'authenticated-user-123',
+        { message: userMessage },
+        testIdempotencyKey,
+      ),
+    ).resolves.toMatchObject({
+      response: 'You have one project: Website redesign.',
+    });
+
+    expect(mockResponsesCreate).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        instructions: expect.stringContaining(
+          'call list_my_projects instead of asking for a project ID',
+        ),
+        tools: expect.arrayContaining([listMyProjectsDeclaration]),
+      }),
+    );
+    expect(mockAiToolExecutor.execute).toHaveBeenCalledWith(
+      'authenticated-user-123',
+      'list_my_projects',
+      {},
+    );
+
+    expect(mockResponsesCreate).toHaveBeenNthCalledWith(
+      2,
+      createRequest([
+        { role: 'user', content: userMessage },
+        {
+          id: 'function-call-item',
+          type: 'function_call',
+          call_id: 'list-projects-call',
+          name: 'list_my_projects',
+          arguments: '{}',
+        },
+        {
+          type: 'function_call_output',
+          call_id: 'list-projects-call',
+          output: JSON.stringify(projects),
+        },
+      ]),
+    );
   });
 
   it('executes multiple function calls sequentially in one model response', async () => {
@@ -1488,8 +1585,7 @@ describe('AiService', () => {
       const sequence = 25 - index;
       return {
         id: String(sequence),
-        role:
-          sequence === 25 || sequence % 2 === 1 ? 'user' : 'assistant',
+        role: sequence === 25 || sequence % 2 === 1 ? 'user' : 'assistant',
         content: sequence === 25 ? message : `Message ${sequence}`,
         created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, sequence)),
       };
@@ -1521,8 +1617,10 @@ describe('AiService', () => {
     );
 
     expect(historyQuery.limit).toHaveBeenCalledWith(20);
-    const providerInput = mockResponsesCreate.mock.calls[0][0]
-      .input as Array<{ role: string; content: string }>;
+    const providerInput = mockResponsesCreate.mock.calls[0][0].input as Array<{
+      role: string;
+      content: string;
+    }>;
     expect(providerInput).toHaveLength(19);
     expect(providerInput[0].content).toBe('Message 7');
     expect(providerInput.at(-1)).toEqual({ role: 'user', content: message });

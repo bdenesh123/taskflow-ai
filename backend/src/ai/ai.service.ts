@@ -27,7 +27,10 @@ import { AiConversation } from './models/ai-conversation.model';
 import { AiGenerationRequest } from './models/ai-generation-request.model';
 import { AiMessage } from './models/ai-message.model';
 import { createAiRequestFingerprint } from './ai-request-fingerprint';
-import { getProjectDetailsDeclaration } from './tools/project-tools';
+import {
+  getProjectDetailsDeclaration,
+  listMyProjectsDeclaration,
+} from './tools/project-tools';
 import { getTasksDeclaration } from './tools/task-tools';
 
 const MAX_FUNCTION_CALLING_ROUNDS = 3;
@@ -38,6 +41,7 @@ const TRANSIENT_RETRY_ERROR_CODES = new Set<string>([
   'rate_limited',
 ]);
 const OPENAI_TOOLS: OpenAI.Responses.Tool[] = [
+  listMyProjectsDeclaration,
   getTasksDeclaration,
   getProjectDetailsDeclaration,
 ];
@@ -703,6 +707,7 @@ export class AiService {
 
     const instructions = [
       'You are Taskflow AI. Give concise, practical responses. Prefer short paragraphs and bullet points. Avoid unnecessary introductions, repetition, and lengthy explanations. Provide detailed explanations only when requested.',
+      'When a user asks what projects they have, asks to list or show projects, or asks about active projects, call list_my_projects instead of asking for a project ID. Present project names and relevant details naturally, say clearly if no projects are returned, and filter by status when active projects are requested. Use the returned list to identify a project by name; if multiple projects are plausible matches, ask the user to clarify. For project-specific operations, use the existing project-specific tools after identifying the project.',
       ...(projectContext
         ? [`Project context: ${JSON.stringify(projectContext)}`]
         : []),

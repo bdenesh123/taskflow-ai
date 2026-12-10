@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { ProjectsService } from './projects.service';
 import { KNEX_CONNECTION } from '../database/database.constants';
+import { Project } from './models/project.model';
 
 interface FakeQuery {
   where: jest.Mock;
@@ -87,6 +88,43 @@ describe('ProjectsService', () => {
 
   it('should be defined', () => {
     expect(service).toBeDefined();
+  });
+
+  it('lists only non-deleted projects the user is a member of', async () => {
+    const projects = [
+      {
+        id: 'project-1',
+        owner_id: 'owner-1',
+        name: 'Shared project',
+        deleted_at: null,
+      },
+    ];
+    const query = Object.assign(Promise.resolve(projects), {
+      join: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      whereNull: jest.fn().mockReturnThis(),
+      select: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+    });
+    const querySpy = jest
+      .spyOn(Project, 'query')
+      .mockReturnValue(query as never);
+
+    await expect(service.findAllForUser('member-1')).resolves.toBe(projects);
+
+    expect(querySpy).toHaveBeenCalledTimes(1);
+    expect(query.join).toHaveBeenCalledWith(
+      'project_members',
+      'projects.id',
+      'project_members.project_id',
+    );
+    expect(query.where).toHaveBeenCalledWith(
+      'project_members.user_id',
+      'member-1',
+    );
+    expect(query.whereNull).toHaveBeenCalledWith('projects.deleted_at');
+    expect(query.select).toHaveBeenCalledWith('projects.*');
+    querySpy.mockRestore();
   });
 
   it('adds an active user only after locking and authorizing the project', async () => {
