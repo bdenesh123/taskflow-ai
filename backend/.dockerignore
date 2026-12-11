@@ -10,7 +10,6 @@ build
 # Environment variables and secrets
 .env
 .env.*
-!.env.example
 
 # Git
 .git
