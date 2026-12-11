@@ -6,7 +6,7 @@ const apiClient = axios.create({
   headers: {
     "Content-Type": "application/json",
   },
-  timeout: 60000,
+  timeout: 120000,
 });
 
 // Attach the access token to authenticated requests.
