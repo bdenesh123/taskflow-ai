@@ -56,7 +56,7 @@ async function handleSubmit() {
         >
           T
         </div>
-        <span class="text-xl font-semibold tracking-tight">TaskFlow</span>
+        <span class="text-xl font-semibold tracking-tight">TaskFlow AI</span>
       </RouterLink>
 
       <div class="mb-8 text-center">
