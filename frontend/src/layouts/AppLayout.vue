@@ -196,7 +196,7 @@ function closeMobileMenu() {
                     T
                   </div>
                   <span class="text-lg font-semibold tracking-tight"
-                    >TaskFlow</span
+                    >TaskFlow AI</span
                   >
                 </RouterLink>
 
