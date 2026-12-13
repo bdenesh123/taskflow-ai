@@ -79,7 +79,7 @@ function closeMobileMenu() {
         >
           T
         </div>
-        <span class="text-lg font-semibold tracking-tight">TaskFlow</span>
+        <span class="text-lg font-semibold tracking-tight">TaskFlow AI</span>
       </RouterLink>
 
       <RouterLink
@@ -325,7 +325,7 @@ function closeMobileMenu() {
       <header
         class="flex h-16 items-center justify-between border-b border-border px-4 sm:px-6 lg:px-8"
       >
-        <p class="text-sm text-muted">Workspace / TaskFlow</p>
+        <p class="text-sm text-muted">Workspace / TaskFlow AI</p>
       </header>
 
       <!-- Vue Router renders the selected child page here -->
