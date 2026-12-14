@@ -67,7 +67,9 @@ onMounted(loadDashboard);
 </script>
 
 <template>
-  <div class="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8 lg:py-10">
+  <div
+    class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8"
+  >
     <!-- Page heading -->
     <div
       class="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-end"
@@ -280,7 +282,7 @@ onMounted(loadDashboard);
     </section>
 
     <!-- My Tasks -->
-    <section class="mt-10">
+    <section class="mt-8">
       <div class="mb-4 flex items-center justify-between">
         <div>
           <h2 class="text-lg font-semibold">My Tasks</h2>
@@ -435,7 +437,7 @@ onMounted(loadDashboard);
       </div>
     </section>
     <!-- Overdue Tasks -->
-    <section class="mt-10">
+    <section class="mt-8">
       <div class="mb-4">
         <h2 class="text-lg font-semibold">Overdue Tasks</h2>
         <p class="mt-1 text-sm text-muted">

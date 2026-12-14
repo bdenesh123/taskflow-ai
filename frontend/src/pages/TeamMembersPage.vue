@@ -45,7 +45,9 @@ onMounted(loadTeamMembers);
 </script>
 
 <template>
-  <div class="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8 lg:py-10">
+  <div
+    class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8"
+  >
     <!-- Team Summary -->
     <section class="grid grid-cols-1 gap-4 sm:grid-cols-3">
       <article class="rounded-2xl border border-border bg-surface p-5">

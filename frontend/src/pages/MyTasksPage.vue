@@ -123,7 +123,9 @@ onMounted(loadMyTasks);
 </script>
 
 <template>
-  <div class="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8 lg:py-10">
+  <div
+    class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8"
+  >
     <div class="mb-8">
       <p class="mb-2 text-sm text-muted">YOUR WORKSPACE</p>
       <h1 class="text-3xl font-semibold tracking-tight">My Tasks</h1>
@@ -317,7 +319,7 @@ onMounted(loadMyTasks);
       </div>
     </section>
     <!-- Task List -->
-    <section class="mt-6">
+    <section class="mt-8">
       <div
         v-if="hasTaskLoadErrors && !isLoading"
         role="alert"

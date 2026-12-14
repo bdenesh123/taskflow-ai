@@ -13,9 +13,11 @@ import {
   Sparkles,
 } from "lucide-vue-next";
 import { onBeforeUnmount, ref, watch } from "vue";
+import { useRoute } from "vue-router";
 import { useOverlayFocus } from "../composables/useOverlayFocus";
 
 const { preference, setPreference } = useTheme();
+const route = useRoute();
 const isMobileMenuOpen = ref(false);
 const mobileMenuDrawer = ref<HTMLElement | null>(null);
 const closeMobileMenuButton = ref<HTMLButtonElement | null>(null);
@@ -333,7 +335,12 @@ function closeMobileMenu() {
       </header>
 
       <!-- Vue Router renders the selected child page here -->
-      <div class="flex min-h-0 flex-1 flex-col">
+      <div
+        class="flex min-h-0 flex-1 flex-col"
+        :class="
+          route.name === 'ai-assistant' ? 'overflow-hidden' : 'overflow-y-auto'
+        "
+      >
         <RouterView />
       </div>
     </main>

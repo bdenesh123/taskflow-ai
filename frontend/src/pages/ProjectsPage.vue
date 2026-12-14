@@ -89,7 +89,9 @@ onMounted(loadProjects);
 </script>
 
 <template>
-  <section class="p-6 md:p-8">
+  <section
+    class="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8"
+  >
     <div class="mb-8 flex items-center justify-between gap-4">
       <div>
         <h1
