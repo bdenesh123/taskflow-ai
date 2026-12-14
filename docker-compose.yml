@@ -6,7 +6,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in the root .env file}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in the root .env file}
       OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY in the root .env file}
-      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:8080}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173,http://localhost:5174,http://localhost:8080}
     ports:
       - "127.0.0.1:3000:3000"
     restart: unless-stopped
