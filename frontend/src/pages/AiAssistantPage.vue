@@ -270,7 +270,7 @@ async function handleConfirmDelete() {
     class="mx-auto flex min-h-0 w-full flex-1 flex-col px-4 sm:px-6 lg:px-8"
   >
     <header
-      class="flex shrink-0 items-center justify-between gap-3 border-b border-border py-5"
+      class="flex shrink-0 items-center justify-between gap-3 border-b border-border py-3 md:py-5"
     >
       <div class="flex items-center gap-3">
         <div
@@ -302,7 +302,7 @@ async function handleConfirmDelete() {
       </button>
     </header>
 
-    <div class="relative flex min-h-0 flex-1 gap-4 py-4">
+    <div class="relative flex min-h-0 flex-1 gap-4 py-2 md:py-4">
       <AiConversationHistory
         class="hidden h-full min-h-0 w-64 shrink-0 rounded-2xl md:flex"
         :conversations="conversations"
@@ -319,7 +319,7 @@ async function handleConfirmDelete() {
       />
 
       <main class="flex min-h-0 min-w-0 flex-1 flex-col">
-        <div ref="messageContainer" class="min-h-0 flex-1 overflow-y-auto py-6">
+        <div ref="messageContainer" class="min-h-0 flex-1 overflow-y-auto py-4 md:py-6">
           <div
             v-if="isLoadingConversation"
             class="flex h-full items-center justify-center gap-3 text-sm text-muted"
@@ -335,30 +335,30 @@ async function handleConfirmDelete() {
           <template v-else>
             <div
               v-if="messages.length === 0"
-              class="flex min-h-full flex-col items-center justify-center px-2 py-8 text-center"
+              class="flex min-h-full flex-col items-center justify-center px-2 py-4 text-center md:py-8"
             >
               <div
-                class="flex h-14 w-14 items-center justify-center rounded-2xl border border-border bg-surface"
+                class="flex h-12 w-12 items-center justify-center rounded-2xl border border-border bg-surface md:h-14 md:w-14"
               >
                 <Bot :size="28" :stroke-width="1.5" />
               </div>
 
-              <h2 class="mt-6 text-2xl font-semibold tracking-tight">
+              <h2 class="mt-4 text-2xl font-semibold tracking-tight md:mt-6">
                 How can I help you today?
               </h2>
 
-              <p class="mt-3 max-w-md text-sm leading-6 text-muted">
+              <p class="mt-2 max-w-md text-sm leading-6 text-muted md:mt-3">
                 I'm Taskflow AI. I can help you understand your work, explore
                 ideas, and get more out of your projects and tasks.
               </p>
 
-              <div class="mt-8 grid w-full max-w-lg gap-3">
+              <div class="mt-5 grid w-full max-w-lg gap-2 md:mt-8 md:gap-3">
                 <button
                   v-for="prompt in suggestedPrompts"
                   :key="prompt"
                   type="button"
                   :disabled="isLoading || canRetry"
-                  class="rounded-xl border border-border bg-surface px-4 py-3 text-left text-sm transition hover:border-muted hover:bg-background disabled:cursor-not-allowed disabled:opacity-50"
+                  class="rounded-xl border border-border bg-surface px-3 py-2.5 text-left text-sm transition hover:border-muted hover:bg-background disabled:cursor-not-allowed disabled:opacity-50 md:px-4 md:py-3"
                   @click="handleSubmit(prompt)"
                 >
                   {{ prompt }}
@@ -417,7 +417,7 @@ async function handleConfirmDelete() {
           </template>
         </div>
 
-        <footer class="shrink-0 border-t border-border py-3">
+        <footer class="shrink-0 border-t border-border py-2 md:py-3">
           <div class="mx-auto w-full max-w-3xl">
             <AiChatComposer
               :is-loading="isLoading"
@@ -425,7 +425,7 @@ async function handleConfirmDelete() {
               @submit="handleSubmit"
             />
 
-            <p class="mt-3 text-center text-xs text-muted">
+            <p class="mt-2 text-center text-xs text-muted md:mt-3">
               Taskflow AI can make mistakes. Verify important information.
             </p>
           </div>
