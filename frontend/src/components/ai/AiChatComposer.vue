@@ -37,7 +37,7 @@ function submitMessage() {
 
 <template>
   <form
-    class="rounded-2xl border border-border bg-surface p-3 shadow-sm"
+    class="rounded-2xl border border-border bg-surface p-2 shadow-sm sm:p-2.5"
     @submit.prevent="submitMessage"
   >
     <label for="ai-message" class="sr-only"> Message Taskflow AI </label>
@@ -45,16 +45,16 @@ function submitMessage() {
     <textarea
       id="ai-message"
       v-model="draft"
-      rows="3"
+      rows="2"
       :maxlength="MAX_MESSAGE_LENGTH"
       :disabled="disabled || isLoading"
       placeholder="Ask Taskflow AI anything..."
-      class="max-h-40 min-h-20 w-full resize-none bg-transparent px-2 py-1 text-sm leading-6 text-foreground outline-none placeholder:text-muted disabled:cursor-not-allowed disabled:opacity-60"
+      class="max-h-40 min-h-12 w-full resize-none bg-transparent px-2 py-0.5 text-sm leading-5 text-foreground outline-none placeholder:text-muted disabled:cursor-not-allowed disabled:opacity-60"
       @keydown.enter.exact.prevent="submitMessage"
     />
 
     <div
-      class="mt-2 flex items-center justify-between border-t border-border pt-3"
+      class="mt-1.5 flex items-center justify-between border-t border-border pt-2"
     >
       <p class="text-xs text-muted">
         Enter to send · Shift + Enter for a new line

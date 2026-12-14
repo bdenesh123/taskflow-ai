@@ -267,7 +267,7 @@ async function handleConfirmDelete() {
 
 <template>
   <section
-    class="mx-auto flex h-[calc(100dvh-8rem)] min-h-[500px] max-w-6xl flex-col px-4 sm:px-6 lg:px-8 md:h-[calc(100dvh-4rem)]"
+    class="mx-auto flex min-h-0 w-full flex-1 flex-col px-4 sm:px-6 lg:px-8"
   >
     <header
       class="flex shrink-0 items-center justify-between gap-3 border-b border-border py-5"
@@ -304,7 +304,7 @@ async function handleConfirmDelete() {
 
     <div class="relative flex min-h-0 flex-1 gap-4 py-4">
       <AiConversationHistory
-        class="hidden h-full w-64 shrink-0 rounded-2xl md:flex"
+        class="hidden h-full min-h-0 w-64 shrink-0 rounded-2xl md:flex"
         :conversations="conversations"
         :active-conversation-id="conversationId"
         :is-loading="isLoadingConversations"
@@ -417,7 +417,7 @@ async function handleConfirmDelete() {
           </template>
         </div>
 
-        <footer class="shrink-0 border-t border-border py-4">
+        <footer class="shrink-0 border-t border-border py-3">
           <div class="mx-auto w-full max-w-3xl">
             <AiChatComposer
               :is-loading="isLoading"

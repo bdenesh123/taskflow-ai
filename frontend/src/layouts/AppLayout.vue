@@ -68,7 +68,7 @@ function closeMobileMenu() {
 </script>
 
 <template>
-  <div class="flex min-h-screen bg-background text-foreground">
+  <div class="flex h-dvh min-h-0 bg-background text-foreground">
     <!-- Sidebar -->
     <aside
       class="hidden w-64 shrink-0 flex-col border-r border-border bg-sidebar p-4 md:flex"
@@ -297,7 +297,11 @@ function closeMobileMenu() {
     </Teleport>
 
     <!-- Main content -->
-    <main ref="mainContent" tabindex="-1" class="min-w-0 flex-1">
+    <main
+      ref="mainContent"
+      tabindex="-1"
+      class="flex min-h-0 min-w-0 flex-1 flex-col"
+    >
       <!-- Mobile header -->
       <header
         class="flex h-16 items-center justify-between border-b border-border px-4 md:hidden"
@@ -329,7 +333,9 @@ function closeMobileMenu() {
       </header>
 
       <!-- Vue Router renders the selected child page here -->
-      <RouterView />
+      <div class="flex min-h-0 flex-1 flex-col">
+        <RouterView />
+      </div>
     </main>
   </div>
 </template>
