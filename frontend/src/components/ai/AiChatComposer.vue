@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { LoaderCircle, Send } from "lucide-vue-next";
 
 const MAX_MESSAGE_LENGTH = 2000;
@@ -14,6 +14,7 @@ const emit = defineEmits<{
 }>();
 
 const draft = ref("");
+const textarea = ref<HTMLTextAreaElement | null>(null);
 
 const remainingCharacters = computed(
   () => MAX_MESSAGE_LENGTH - draft.value.length,
@@ -23,7 +24,23 @@ const canSubmit = computed(
   () => draft.value.trim().length > 0 && !props.isLoading && !props.disabled,
 );
 
-function submitMessage() {
+function resizeTextarea() {
+  const element = textarea.value;
+  if (!element) return;
+
+  element.style.height = "auto";
+  element.style.height = `${Math.min(element.scrollHeight, 160)}px`;
+  element.style.overflowY = element.scrollHeight > 160 ? "auto" : "hidden";
+}
+
+watch(draft, async () => {
+  await nextTick();
+  resizeTextarea();
+}, { flush: "post" });
+
+onMounted(resizeTextarea);
+
+async function submitMessage() {
   const message = draft.value.trim();
 
   if (!message || !canSubmit.value) {
@@ -32,6 +49,8 @@ function submitMessage() {
 
   emit("submit", message);
   draft.value = "";
+  await nextTick();
+  resizeTextarea();
 }
 </script>
 
@@ -44,12 +63,13 @@ function submitMessage() {
 
     <textarea
       id="ai-message"
+      ref="textarea"
       v-model="draft"
-      rows="2"
+      rows="1"
       :maxlength="MAX_MESSAGE_LENGTH"
       :disabled="disabled || isLoading"
       placeholder="Ask Taskflow AI anything..."
-      class="max-h-40 min-h-12 w-full resize-none bg-transparent px-2 py-0.5 text-sm leading-5 text-foreground outline-none placeholder:text-muted disabled:cursor-not-allowed disabled:opacity-60"
+      class="min-h-6 w-full resize-none overflow-y-hidden bg-transparent px-2 py-0.5 text-sm leading-5 text-foreground outline-none placeholder:text-muted disabled:cursor-not-allowed disabled:opacity-60"
       @keydown.enter.exact.prevent="submitMessage"
     />
 
