@@ -151,7 +151,7 @@ async function handleDeactivateAccount() {
       <div class="mb-6">
         <h2 class="text-lg font-semibold">Personal Information</h2>
         <p class="mt-1 text-sm text-muted">
-          Your registered TaskFlow account details.
+          Your registered TaskFlow AI account details.
         </p>
       </div>
 
@@ -262,7 +262,7 @@ async function handleDeactivateAccount() {
 
             <p class="mt-2 text-sm leading-6 text-muted">
               Enter your current password to confirm that you want to deactivate
-              your TaskFlow account. This action will sign you out.
+              your TaskFlow AI account. This action will sign you out.
             </p>
 
             <form

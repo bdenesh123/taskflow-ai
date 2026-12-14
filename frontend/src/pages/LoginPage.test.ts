@@ -48,7 +48,7 @@ describe("login page", () => {
     expect(loginError.showRegistrationGuidance).toBe(true);
     expect(html).toContain(loginError.message);
     expect(html).toContain("Unable to sign in");
-    expect(html).toContain("New to TaskFlow?");
+    expect(html).toContain("New to TaskFlow AI?");
     expect(html).toContain('href="/register"');
     expect(html).toContain("Create an account");
     expect(html).not.toContain("bg-primary");

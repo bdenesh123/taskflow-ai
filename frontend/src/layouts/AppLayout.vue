@@ -309,7 +309,7 @@ function closeMobileMenu() {
             T
           </div>
 
-          <span class="text-lg font-semibold tracking-tight">TaskFlow</span>
+          <span class="text-lg font-semibold tracking-tight">TaskFlow AI</span>
         </RouterLink>
 
         <button

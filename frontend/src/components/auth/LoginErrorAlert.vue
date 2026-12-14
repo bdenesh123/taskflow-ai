@@ -19,7 +19,7 @@ defineProps<{
       <p class="text-sm leading-5 text-muted">{{ message }}</p>
 
       <p v-if="showRegistrationGuidance" class="text-sm leading-5 text-muted">
-        New to TaskFlow?
+        New to TaskFlow AI?
         <RouterLink
           to="/register"
           class="font-medium text-foreground underline-offset-4 hover:underline"

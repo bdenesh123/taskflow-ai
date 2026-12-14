@@ -99,7 +99,7 @@ async function handleSubmit() {
         </h1>
 
         <p class="mt-2 text-sm text-muted">
-          Get started with your own TaskFlow workspace.
+          Get started with your own TaskFlow AI workspace.
         </p>
       </div>
 
